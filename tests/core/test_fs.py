@@ -249,3 +249,20 @@ def test_interprocess_file_lock_does_not_unlock_when_acquire_fails(
         pass
 
     assert mock_msvcrt.LK_UNLCK not in calls
+
+
+def test_iter_lines_reversed_handles_multibyte_utf8_across_chunks(tmp_path: Path):
+    """iter_lines_reversed yields lines newest-first even when UTF-8 spans chunks."""
+    from scansort.core.fs import iter_lines_reversed
+
+    p = tmp_path / "log.jsonl"
+    lines = [f'{{"idx": {i}, "label": "café_日本語_{i}"}}' for i in range(10)]
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    got = list(iter_lines_reversed(p, chunk_size=17))
+    assert got == list(reversed(lines))
+
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert list(iter_lines_reversed(empty, chunk_size=16)) == []
+    assert list(iter_lines_reversed(tmp_path / "missing.jsonl")) == []

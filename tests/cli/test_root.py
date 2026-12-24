@@ -149,3 +149,24 @@ def test_main_cli_routes_all_subcommands():
             )
             assert main_cli([subcmd, *extra_args]) == 0
             assert mock_handler.called
+
+
+def test_cli_help_does_not_import_heavy_dependencies():
+    import subprocess
+    import sys
+
+    code = """
+import sys
+from scansort.cli.root import main_cli
+rc = main_cli(["help"])
+assert rc == 0
+loaded = [
+    m for m in ("google.genai", "pypdf", "pikepdf", "img2pdf", "keyring", "pystray", "tkinter")
+    if m in sys.modules
+]
+assert not loaded, f"Unexpected eager heavy imports: {loaded}"
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert res.returncode == 0, res.stderr + res.stdout

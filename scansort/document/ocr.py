@@ -108,10 +108,7 @@ def _page_text_length(page: object) -> int:
 
 
 def _reader_needs_ocr(reader: PdfReader, min_chars_per_page: int) -> bool:
-    pages = list(reader.pages)
-    if not pages:
-        return False
-    return any(_page_text_length(page) < min_chars_per_page for page in pages)
+    return any(_page_text_length(page) < min_chars_per_page for page in reader.pages)
 
 
 def needs_ocr(pdf_path: Path, min_chars_per_page: int = MIN_OCR_CHARS_PER_PAGE) -> bool:
@@ -179,8 +176,12 @@ def _extract_page_image(page: object):
             continue
         area = pil_image.size[0] * pil_image.size[1]
         if area > best_area:
+            if best is not None:
+                best.close()
             best = pil_image
             best_area = area
+        else:
+            pil_image.close()
     if best is None:
         return None
     return best, best.size
@@ -226,11 +227,15 @@ def _build_overlay_stream(
     scale_y = page_height / image_height if image_height else 1.0
 
     operators = ["q", "BT", "3 Tr"]
+    last_font: str | None = None
     for left, top, _width, height, text in words:
         font_size = max(1.0, height * scale_y * _MAX_WORD_HEIGHT_RATIO)
+        font_spec = f"{_FONT_RESOURCE_NAME} {font_size:.2f} Tf"
+        if font_spec != last_font:
+            operators.append(font_spec)
+            last_font = font_spec
         x = left_offset + left * scale_x
         y = bottom_offset + (image_height - (top + height)) * scale_y
-        operators.append(f"{_FONT_RESOURCE_NAME} {font_size:.2f} Tf")
         operators.append(f"1 0 0 1 {x:.2f} {y:.2f} Tm")
         operators.append(f"({_escape_pdf_text(text)}) Tj")
     operators.append("ET")
@@ -244,11 +249,11 @@ def _append_text_layer(
     words: list[tuple[int, int, int, int, str]],
     image_size: tuple[int, int],
 ) -> None:
-    """Append a DecodedStreamObject carrying the invisible text layer to *page*."""
+    """Append a compressed stream carrying the invisible text layer to *page*."""
     _install_font_resource(writer, page)
     stream = DecodedStreamObject()
     stream.set_data(_build_overlay_stream(words, image_size, page))
-    stream_ref = writer._add_object(stream)
+    stream_ref = writer._add_object(stream.flate_encode())
     contents = page.get(NameObject("/Contents"))  # type: ignore[attr-defined]
     resolved = contents.get_object() if contents is not None else None
     if isinstance(resolved, ArrayObject):
@@ -330,17 +335,12 @@ def ocr_pdf_inplace(
         _materialize_output(target, pdf_path)
         return target, None
 
-    writer = PdfWriter()
-    try:
-        writer.append(reader)
-    except (PyPdfError, PyPdfDeprecationError, OSError, ValueError) as e:
-        raise OcrError(f"Could not reparse {pdf_path.name} for OCR: {e}") from e
-    _copy_document_metadata(reader, writer)
-
     confidences: list[float] = []
-    overlay_added = False
+    ocr_results: list[
+        tuple[int, list[tuple[int, int, int, int, str]], tuple[int, int]]
+    ] = []
     for index in pages_needing:
-        page = writer.pages[index]
+        page = pages[index]
         extracted = _extract_page_image(page)
         if extracted is None:
             logger.info(
@@ -356,17 +356,28 @@ def ocr_pdf_inplace(
             )
         except (OSError, RuntimeError, ValueError, *_TESSERACT_ERRORS) as e:
             raise OcrError(f"OCR failed for {pdf_path.name}: {e}") from e
+        finally:
+            pil_image.close()
         words, confidence = _parse_ocr_data(data)
         if not words:
             continue
-        _append_text_layer(writer, page, words, image_size)
-        overlay_added = True
+        ocr_results.append((index, words, image_size))
         if confidence is not None:
             confidences.append(confidence)
 
-    if not overlay_added:
+    if not ocr_results:
         _materialize_output(target, pdf_path)
         return target, None
+
+    writer = PdfWriter()
+    try:
+        writer.append(reader)
+    except (PyPdfError, PyPdfDeprecationError, OSError, ValueError) as e:
+        raise OcrError(f"Could not reparse {pdf_path.name} for OCR: {e}") from e
+    _copy_document_metadata(reader, writer)
+
+    for index, words, image_size in ocr_results:
+        _append_text_layer(writer, writer.pages[index], words, image_size)
 
     try:
         atomic_write(target, lambda out: writer.write(out))
@@ -376,6 +387,6 @@ def ocr_pdf_inplace(
     logger.info(
         "Embedded OCR text layer into %s (pages OCR'd: %d).",
         target.name,
-        len(pages_needing),
+        len(ocr_results),
     )
     return target, mean_confidence

@@ -168,3 +168,43 @@ def test_check_duplicate_mid_stream_os_error_returns_none(tmp_path: Path):
     with patch("builtins.open", guarded_open), pytest.raises(OSError):
         # Mid-stream error must surface, not be misread as "no duplicate".
         check_duplicate(h, hist)
+
+
+def test_check_duplicate_incremental_cache_handles_append_and_truncation(
+    tmp_path: Path,
+):
+    """Tail cache reads only appended bytes and rebuilds cleanly on truncation."""
+    from scansort.pipeline.hasher import _clear_duplicate_cache
+
+    _clear_duplicate_cache()
+    hist = tmp_path / "history.jsonl"
+    hist.write_text(
+        json.dumps({"sha256": "h1", "status": "SUCCESS", "destination": "/a.pdf"})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert check_duplicate("h1", hist)["destination"] == "/a.pdf"
+    assert check_duplicate("h2", hist) is None
+
+    # Append second record and mark first UNDONE
+    with open(hist, "a", encoding="utf-8") as f:
+        f.write(
+            json.dumps({"sha256": "h1", "status": "UNDONE", "destination": "/a.pdf"})
+            + "\n"
+        )
+        f.write(
+            json.dumps({"sha256": "h2", "status": "SUCCESS", "destination": "/b.pdf"})
+            + "\n"
+        )
+
+    assert check_duplicate("h1", hist) is None
+    assert check_duplicate("h2", hist)["destination"] == "/b.pdf"
+
+    # Truncate/rewrite file smaller than prior size -> cache must rebuild
+    hist.write_text(
+        json.dumps({"sha256": "h3", "status": "SUCCESS", "destination": "/c.pdf"})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert check_duplicate("h2", hist) is None
+    assert check_duplicate("h3", hist)["destination"] == "/c.pdf"

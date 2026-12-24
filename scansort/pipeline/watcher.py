@@ -1,6 +1,7 @@
 """Filesystem drop folder monitor utilizing Rust-powered watchfiles with native debouncing."""
 
 import logging
+import os
 import queue
 import threading
 from pathlib import Path
@@ -206,18 +207,45 @@ class DropFolderWatcher:
         registry = self._swept if persistent else seen
         present: set[Path] = set()
         try:
-            for candidate in sorted(folder.iterdir()):
-                present.add(candidate)
-                self._enqueue_candidate(
-                    candidate, registry, "Queuing pre-existing scan"
-                )
+            with os.scandir(folder) as it:
+                entries = sorted(it, key=lambda e: e.name)
         except OSError as e:
             logger.warning("Could not enumerate watch folder %s: %s", folder, e)
+            entries = []
+
+        for entry in entries:
+            name = entry.name
+            if name.startswith(IGNORED_PREFIXES):
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            if ext in TEMPORARY_EXTENSIONS:
+                continue
+            try:
+                if entry.is_dir():
+                    continue
+                mtime_ns = entry.stat().st_mtime_ns
+            except OSError:
+                continue
+            candidate = Path(entry.path)
+            present.add(candidate)
+            if not is_supported_format(candidate):
+                continue
+            with self._lock:
+                if self._paused:
+                    logger.debug("Watcher is paused; ignoring candidate %s.", name)
+                    continue
+                if registry.get(candidate) == mtime_ns:
+                    continue
+                registry[candidate] = mtime_ns
+            logger.info("%s: %s", "Queuing pre-existing scan", name)
+            self.file_queue.put(candidate)
+
         if persistent:
             # Bound the registry to files still present in the drop folder.
-            for stale in list(registry):
-                if stale not in present:
-                    del registry[stale]
+            with self._lock:
+                for stale in list(registry):
+                    if stale not in present:
+                        registry.pop(stale, None)
 
     def start(self) -> None:
         """Run the blocking watchfiles event loop until stop() is called."""

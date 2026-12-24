@@ -1,29 +1,28 @@
 """Unified logging, audit tracking, and cost accounting package for ScanSort."""
 
-from scansort.logging.audit import (
-    CSV_FIELD_MAPPING,
-    CSV_HEADERS,
-    AuditLogger,
-    sydney_now,
-)
-from scansort.logging.cost import (
-    ModelPricing,
-    calculate_gemini_cost,
-    format_token_cost_summary,
-    get_model_pricing,
-)
-from scansort.logging.gemini_logger import log_classification_event
-from scansort.logging.setup import configure_file_logging
+import importlib
 
-__all__ = [
-    "CSV_FIELD_MAPPING",
-    "CSV_HEADERS",
-    "AuditLogger",
-    "ModelPricing",
-    "calculate_gemini_cost",
-    "configure_file_logging",
-    "format_token_cost_summary",
-    "get_model_pricing",
-    "log_classification_event",
-    "sydney_now",
-]
+_LAZY_EXPORTS: dict[str, str] = {
+    "CSV_FIELD_MAPPING": "scansort.logging.audit",
+    "CSV_HEADERS": "scansort.logging.audit",
+    "AuditLogger": "scansort.logging.audit",
+    "sydney_now": "scansort.logging.audit",
+    "ModelPricing": "scansort.logging.cost",
+    "calculate_gemini_cost": "scansort.logging.cost",
+    "format_token_cost_summary": "scansort.logging.cost",
+    "get_model_pricing": "scansort.logging.cost",
+    "log_classification_event": "scansort.logging.gemini_logger",
+    "configure_file_logging": "scansort.logging.setup",
+}
+
+
+def __getattr__(name: str) -> object:
+    module_path = _LAZY_EXPORTS.get(name)
+    if module_path is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(module_path), name)
+    globals()[name] = value
+    return value
+
+
+__all__ = list(_LAZY_EXPORTS)

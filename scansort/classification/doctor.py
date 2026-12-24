@@ -401,12 +401,19 @@ def _detect_near_duplicates(
     profiles = _folder_profiles(records)
     profile_docs = [" ".join(profiles.get(folder, [])) for folder in folders]
     index = _TfidfIndex(profile_docs)
+    normalized_names = [_normalize_name(folder) for folder in folders]
 
     findings: list[DoctorFinding] = []
     for i in range(len(folders)):
+        norm_left = normalized_names[i]
         for j in range(i + 1, len(folders)):
             left, right = folders[i], folders[j]
-            name_similarity = _name_similarity(left, right)
+            norm_right = normalized_names[j]
+            name_similarity = (
+                difflib.SequenceMatcher(None, norm_left, norm_right).ratio()
+                if norm_left and norm_right
+                else 0.0
+            )
             profile_similarity = 0.0
             if (
                 len(profiles.get(left, [])) >= DOCTOR_NEARDUP_PROFILE_MIN_DOCS
@@ -463,16 +470,21 @@ def _detect_ghost_folders(
 ) -> list[DoctorFinding]:
     """Flag folders that received no filing (direct or descendant) within the window."""
     latest_by_folder: dict[str, datetime] = {}
+    folder_set = set(folders)
     for record in _active_filing_records(records):
         timestamp = _parse_timestamp(record)
         if timestamp is None:
             continue
         destination = _record_folder(record)
-        for folder in folders:
-            if destination == folder or destination.startswith(folder + "/"):
-                current = latest_by_folder.get(folder)
+        if not destination:
+            continue
+        parts = destination.split("/")
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            if prefix in folder_set:
+                current = latest_by_folder.get(prefix)
                 if current is None or timestamp > current:
-                    latest_by_folder[folder] = timestamp
+                    latest_by_folder[prefix] = timestamp
 
     cutoff = now - timedelta(days=_NEVER_FILED_AGE_DAYS)
     findings: list[DoctorFinding] = []

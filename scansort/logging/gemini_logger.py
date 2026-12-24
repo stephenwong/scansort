@@ -12,9 +12,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _clean_for_log(value: object) -> str:
+def _clean_for_log(value: object, api_key: str | None = None) -> str:
     """Collapse newlines (anti log-forging) and redact any embedded secrets."""
-    return redact_secrets_from_text(" ".join(str(value).split()))
+    return redact_secrets_from_text(
+        " ".join(str(value).split()), key=api_key, use_vault=False
+    )
 
 
 def log_classification_event(
@@ -28,6 +30,7 @@ def log_classification_event(
     cached_tokens: int = 0,
     thoughts_tokens: int = 0,
     raw_response_text: str | None = None,
+    api_key: str | None = None,
 ) -> None:
     """Emit comprehensive structured log messages for a completed Gemini classification.
 
@@ -49,23 +52,25 @@ def log_classification_event(
     logger.info(
         "Classified '%s' in %.2fs using %s -> target='%s' "
         "(conf=%.2f, type=%s, date=%s, title='%s', orient=%d°)",
-        file_name,
+        _clean_for_log(file_name, api_key=api_key),
         latency_seconds,
-        model,
-        classification.target_folder,
+        _clean_for_log(model, api_key=api_key),
+        _clean_for_log(classification.target_folder, api_key=api_key),
         classification.confidence,
-        classification.document_type,
-        classification.document_date,
-        classification.description,
+        _clean_for_log(classification.document_type, api_key=api_key),
+        _clean_for_log(classification.document_date, api_key=api_key),
+        _clean_for_log(classification.description, api_key=api_key),
         classification.orientation_correction,
     )
 
     reason = classification.folder_reasoning
     if reason and reason.strip():
-        logger.info("Folder reason: %s", _clean_for_log(reason))
+        logger.info("Folder reason: %s", _clean_for_log(reason, api_key=api_key))
 
     if routing_rationale and routing_rationale.strip():
-        logger.info("Routing decision: %s", _clean_for_log(routing_rationale))
+        logger.info(
+            "Routing decision: %s", _clean_for_log(routing_rationale, api_key=api_key)
+        )
 
     if prompt_tokens > 0 or candidates_tokens > 0 or thoughts_tokens > 0:
         logger.info(
@@ -79,4 +84,7 @@ def log_classification_event(
         )
 
     if raw_response_text:
-        logger.debug("Raw Gemini response: %s", _clean_for_log(raw_response_text))
+        logger.debug(
+            "Raw Gemini response: %s",
+            _clean_for_log(raw_response_text, api_key=api_key),
+        )

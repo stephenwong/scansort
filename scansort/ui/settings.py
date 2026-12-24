@@ -654,7 +654,14 @@ class SettingsDialog(SingletonToplevel):
             if new_cfg.start_on_boot != actual_autorun:
                 new_cfg.start_on_boot = actual_autorun
                 try:
-                    save_config(new_cfg)
+                    op_lock = get_default_app_dir() / OPERATIONS_LOCK_FILENAME
+                    with interprocess_file_lock(op_lock):
+                        try:
+                            disk_cfg = load_config()
+                        except ValueError:
+                            disk_cfg = new_cfg
+                        disk_cfg.start_on_boot = actual_autorun
+                        save_config(disk_cfg)
                 except OSError as e:
                     # F32: never silently diverge config.json from OS state.
                     logger.warning(

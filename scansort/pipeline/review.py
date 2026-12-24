@@ -112,8 +112,10 @@ def _load_history_index(
                         dest_p = rec.get("destination_path")
                         if dest_p:
                             try:
-                                resolved = str(Path(dest_p).resolve())
-                                path_map[resolved] = rec
+                                norm_dest = os.path.normcase(
+                                    os.path.abspath(str(dest_p))
+                                )
+                                path_map[norm_dest] = rec
                             except OSError, ValueError:
                                 pass
                         new_fn = rec.get("new_filename")
@@ -145,11 +147,6 @@ def get_review_queue(
     if not review_dir.exists() or not review_dir.is_dir():
         return []
 
-    # Build history lookup index
-    h_path = history_path or (get_default_app_dir() / HISTORY_JSONL_NAME)
-    path_map, name_map = _load_history_index(h_path)
-
-    items: list[ReviewItem] = []
     dup_dir = resolve_duplicates_dir(docs_root, fallback_folder)
     docs_root_resolved = docs_root.resolve()
     try:
@@ -158,14 +155,23 @@ def get_review_queue(
             for p in review_dir.rglob("*")
             if p.is_file()
             and p.suffix.lower() in SUPPORTED_EXTENSIONS
-            and not p.is_relative_to(dup_dir)
+            and not (p_resolved := p.resolve()).is_relative_to(dup_dir)
             # Invariant G: never act on content reached outside the managed root
             # (e.g. a symlinked file pointing elsewhere).
-            and p.resolve().is_relative_to(docs_root_resolved)
+            and p_resolved.is_relative_to(docs_root_resolved)
         ]
     except OSError as e:
         logger.error("Failed to scan review folder %s: %s", review_dir, e)
         return []
+
+    if not candidate_files:
+        return []
+
+    # Build history lookup index only when unreviewed files actually exist.
+    h_path = history_path or (get_default_app_dir() / HISTORY_JSONL_NAME)
+    path_map, name_map = _load_history_index(h_path)
+
+    items: list[ReviewItem] = []
 
     for file_path in candidate_files:
         try:
@@ -175,8 +181,14 @@ def get_review_queue(
         except OSError:
             continue
 
-        resolved_path_str = str(file_path.resolve())
-        rec = path_map.get(resolved_path_str) or name_map.get(file_path.name) or {}
+        norm_raw = os.path.normcase(os.path.abspath(file_path))
+        norm_resolved = os.path.normcase(str(file_path.resolve()))
+        rec = (
+            path_map.get(norm_resolved)
+            or path_map.get(norm_raw)
+            or name_map.get(file_path.name)
+            or {}
+        )
 
         summary = str(rec.get("summary", "") or "").strip()
         doc_type = str(rec.get("document_type", "Other") or "Other")
@@ -387,150 +399,152 @@ def file_reviewed_item(
     # Invariant B: reviewed image originals are normalized to PDF (with XMP)
     # before filing; conversion failures fall back to the original extension.
     source_path, converted_pdf = _convert_review_source_to_pdf(item)
+    dest_path: Path | None = None
+    try:
+        suffix = source_path.suffix.lower() or ".pdf"
+        desired_name = f"{clean_date}_{clean_desc}{suffix}"
 
-    suffix = source_path.suffix.lower() or ".pdf"
-    desired_name = f"{clean_date}_{clean_desc}{suffix}"
+        app_dir = get_default_app_dir()
+        jsonl_path = history_jsonl or (app_dir / HISTORY_JSONL_NAME)
+        csv_path = history_csv or (app_dir / HISTORY_CSV_NAME)
 
-    app_dir = get_default_app_dir()
-    jsonl_path = history_jsonl or (app_dir / HISTORY_JSONL_NAME)
-    csv_path = history_csv or (app_dir / HISTORY_CSV_NAME)
-
-    # Compute SHA-256 from the original scan identity BEFORE any in-place
-    # rewrite; FAILED records carry the "UNKNOWN" sentinel, not a digest.
-    file_hash = (
-        item.sha256
-        if item.sha256 and item.sha256 != "UNKNOWN"
-        else compute_file_sha256(item.file_path)
-    )
-
-    # Consult the user before taking the cross-process lock so the interactive
-    # prompt never blocks another process's critical section.
-    file_anyway = False
-    if on_duplicate is not None:
-        pre_existing = check_duplicate(
-            file_hash, jsonl_path, ignore_path=item.file_path
+        # Compute SHA-256 from the original scan identity BEFORE any in-place
+        # rewrite; FAILED records carry the "UNKNOWN" sentinel, not a digest.
+        file_hash = (
+            item.sha256
+            if item.sha256 and item.sha256 != "UNKNOWN"
+            else compute_file_sha256(item.file_path)
         )
-        if pre_existing is not None:
-            file_anyway = bool(on_duplicate(pre_existing))
 
-    indexed = False
-    with interprocess_file_lock(op_lock):
-        dest_dir.mkdir(parents=True, exist_ok=True)
-
-        if not source_path.exists():
-            raise FileNotFoundError(f"Source file {item.file_path} no longer exists")
-
-        # Re-verify duplicates atomically with the move (invariant D).
-        race_record = check_duplicate(file_hash, jsonl_path, ignore_path=item.file_path)
-        if race_record is not None and not file_anyway:
-            dest_path = _route_review_duplicate(
-                item=item,
-                source_path=source_path,
-                desired_name=desired_name,
-                file_hash=file_hash,
-                config=config,
-                jsonl_path=jsonl_path,
-                csv_path=csv_path,
+        # Consult the user before taking the cross-process lock so the interactive
+        # prompt never blocks another process's critical section.
+        file_anyway = False
+        if on_duplicate is not None:
+            pre_existing = check_duplicate(
+                file_hash, jsonl_path, ignore_path=item.file_path
             )
-        else:
-            dest_path = resolve_collision(dest_dir, desired_name)
+            if pre_existing is not None:
+                file_anyway = bool(on_duplicate(pre_existing))
 
-            # Update PDF metadata in-place before moving if PDF
-            if source_path.suffix.lower() == ".pdf":
-                try:
-                    process_pdf_metadata_and_rotation(
-                        pdf_path=source_path,
-                        output_path=source_path,
-                        title=clean_desc,
-                        subject=item.summary,
-                        keywords=[item.document_type, normalized_folder],
-                    )
-                except (OSError, ValueError, PyPdfError, PyPdfDeprecationError) as e:
-                    logger.warning(
-                        "Could not update metadata during review filing: %s", e
-                    )
+        indexed = False
+        with interprocess_file_lock(op_lock):
+            dest_dir.mkdir(parents=True, exist_ok=True)
 
-            # Move file atomically to destination
-            try:
-                shutil.move(str(source_path), str(dest_path))
-            except OSError:
-                try:
-                    dest_path.unlink(missing_ok=True)
-                except OSError as cleanup_err:
-                    logger.warning(
-                        "Could not remove partial destination %s: %s",
-                        dest_path,
-                        cleanup_err,
-                    )
-                raise
+            if not source_path.exists():
+                raise FileNotFoundError(f"Source file {item.file_path} no longer exists")
 
-            audit_logger = AuditLogger(
-                jsonl_path=jsonl_path,
-                csv_path=csv_path,
-                mirror_csv_path=config.mirror_csv_path,
-            )
-            audit_logger.log_scan(
-                _build_review_audit_entry(
-                    item,
-                    status="REVIEWED",
-                    sha256=file_hash,
-                    new_filename=dest_path.name,
-                    destination_folder=normalized_folder,
-                    destination_path=str(dest_path),
+            # Re-verify duplicates atomically with the move (invariant D).
+            race_record = check_duplicate(file_hash, jsonl_path, ignore_path=item.file_path)
+            if race_record is not None and not file_anyway:
+                dest_path = _route_review_duplicate(
+                    item=item,
+                    source_path=source_path,
+                    desired_name=desired_name,
+                    file_hash=file_hash,
+                    config=config,
+                    jsonl_path=jsonl_path,
+                    csv_path=csv_path,
                 )
-            )
+            else:
+                dest_path = resolve_collision(dest_dir, desired_name)
 
-            # Self-improving memory: index the human-corrected filing under
-            # the operations lock so the next similar scan retrieves it.
-            # Best-effort: an index failure must not fail the filing.
-            if config.rag_memory_enabled:
-                try:
-                    indexed = bool(
-                        MemoryStore(memory_db_path_for(jsonl_path.parent)).index_record(
-                            {
-                                "sha256": file_hash,
-                                "destination_folder": normalized_folder,
-                                "summary": item.summary,
-                                "document_type": item.document_type,
-                                "suggested_folder": item.suggested_folder,
-                                "status": "REVIEWED",
-                            }
+                # Update PDF metadata in-place before moving if PDF
+                if source_path.suffix.lower() == ".pdf":
+                    try:
+                        process_pdf_metadata_and_rotation(
+                            pdf_path=source_path,
+                            output_path=source_path,
+                            title=clean_desc,
+                            subject=item.summary,
+                            keywords=[item.document_type, normalized_folder],
                         )
-                    )
-                except Exception as e:  # noqa: BLE001 - memory never breaks filing
-                    logger.warning("RAG memory index failed: %s", e)
+                    except (OSError, ValueError, PyPdfError, PyPdfDeprecationError) as e:
+                        logger.warning(
+                            "Could not update metadata during review filing: %s", e
+                        )
 
-            # Save keyword hint if requested (best-effort: a hint failure must
-            # not misreport an already-completed filing as failed).
-            if keyword_hint and str(keyword_hint).strip():
-                h_path = hints_path or get_default_hints_path()
+                # Move file atomically to destination
                 try:
-                    add_folder_hint(
-                        normalized_folder, keyword_hint.strip(), hints_path=h_path
-                    )
-                    logger.info(
-                        "Added keyword hint '%s' for folder '%s'",
-                        keyword_hint.strip(),
-                        normalized_folder,
-                    )
-                except OSError as e:
-                    logger.warning(
-                        "Could not save keyword hint for %s: %s",
-                        normalized_folder,
-                        e,
-                    )
+                    shutil.move(str(source_path), str(dest_path))
+                except OSError:
+                    try:
+                        dest_path.unlink(missing_ok=True)
+                    except OSError as cleanup_err:
+                        logger.warning(
+                            "Could not remove partial destination %s: %s",
+                            dest_path,
+                            cleanup_err,
+                        )
+                    raise
 
-    # Report the real indexing outcome outside the operations lock so callers
-    # (CLI/GUI) only claim a learned filing when one actually happened.
-    if on_indexed is not None:
-        on_indexed(indexed)
+                audit_logger = AuditLogger(
+                    jsonl_path=jsonl_path,
+                    csv_path=csv_path,
+                    mirror_csv_path=config.mirror_csv_path,
+                )
+                audit_logger.log_scan(
+                    _build_review_audit_entry(
+                        item,
+                        status="REVIEWED",
+                        sha256=file_hash,
+                        new_filename=dest_path.name,
+                        destination_folder=normalized_folder,
+                        destination_path=str(dest_path),
+                    )
+                )
 
-    if converted_pdf is not None:
-        converted_pdf.unlink(missing_ok=True)
-        # The image was converted and its PDF filed; the consumed original
-        # must not linger in _Review_Needed and reappear in the queue.
-        if dest_path.exists() and item.file_path.exists():
-            item.file_path.unlink(missing_ok=True)
+                # Self-improving memory: index the human-corrected filing under
+                # the operations lock so the next similar scan retrieves it.
+                # Best-effort: an index failure must not fail the filing.
+                if config.rag_memory_enabled:
+                    try:
+                        indexed = bool(
+                            MemoryStore(memory_db_path_for(jsonl_path.parent)).index_record(
+                                {
+                                    "sha256": file_hash,
+                                    "destination_folder": normalized_folder,
+                                    "summary": item.summary,
+                                    "document_type": item.document_type,
+                                    "suggested_folder": item.suggested_folder,
+                                    "status": "REVIEWED",
+                                }
+                            )
+                        )
+                    except Exception as e:  # noqa: BLE001 - memory never breaks filing
+                        logger.warning("RAG memory index failed: %s", e)
+
+                # Save keyword hint if requested (best-effort: a hint failure must
+                # not misreport an already-completed filing as failed).
+                if keyword_hint and str(keyword_hint).strip():
+                    h_path = hints_path or get_default_hints_path()
+                    try:
+                        add_folder_hint(
+                            normalized_folder, keyword_hint.strip(), hints_path=h_path
+                        )
+                        logger.info(
+                            "Added keyword hint '%s' for folder '%s'",
+                            keyword_hint.strip(),
+                            normalized_folder,
+                        )
+                    except OSError as e:
+                        logger.warning(
+                            "Could not save keyword hint for %s: %s",
+                            normalized_folder,
+                            e,
+                        )
+
+        # Report the real indexing outcome outside the operations lock so callers
+        # (CLI/GUI) only claim a learned filing when one actually happened.
+        if on_indexed is not None:
+            on_indexed(indexed)
+
+    finally:
+        if converted_pdf is not None:
+            converted_pdf.unlink(missing_ok=True)
+            # The image was converted and its PDF filed; the consumed original
+            # must not linger in _Review_Needed and reappear in the queue.
+            if dest_path is not None and dest_path.exists() and item.file_path.exists():
+                item.file_path.unlink(missing_ok=True)
 
     logger.info("Reviewed and filed scan: %s -> %s", item.filename, dest_path)
     return dest_path

@@ -47,7 +47,7 @@ from scansort.document.ocr import (
     has_ocr_support,
     ocr_pdf_inplace,
 )
-from scansort.document.preview import is_pdf_blank
+from scansort.document.preview import is_pdf_blank, open_unlocked_pdf
 from scansort.logging import AuditLogger
 from scansort.pipeline.dispatcher import (
     OPERATIONS_LOCK_FILENAME,
@@ -278,7 +278,8 @@ class ScanSortPipeline:
         into another file's toast.
         """
         cfg = config or self.config
-        if is_pdf_blank(staging_pdf):
+        staging_reader = open_unlocked_pdf(staging_pdf)
+        if is_pdf_blank(staging_pdf, reader=staging_reader):
             blank_target = f"{REVIEW_NEEDED_DIR}/{BLANK_SCANS_DIR}"
             logger.info(
                 "Blank scan detected locally for '%s' -> routing to %s ($0 API cost).",
@@ -305,7 +306,7 @@ class ScanSortPipeline:
         taxonomy = self.folder_mapper.get_taxonomy()
         hints = load_folder_hints(self.hints_path)
         examples, folder_thresholds, memory_note = self._retrieve_memory_context(
-            staging_pdf, original_name, taxonomy, cfg
+            staging_pdf, original_name, taxonomy, cfg, reader=staging_reader
         )
         classification = self.classifier.classify_document(
             staging_pdf,
@@ -322,6 +323,8 @@ class ScanSortPipeline:
         original_name: str,
         taxonomy: list[str],
         cfg: AppConfig,
+        *,
+        reader: object | None = None,
     ) -> tuple[list | None, dict[str, float] | None, str | None]:
         """Return ``(examples, folder_thresholds, memory_note)`` for the prompt.
 
@@ -356,11 +359,14 @@ class ScanSortPipeline:
                         backfilled = store.backfill_from_history(
                             self.audit_logger.jsonl_path, limit=MEMORY_BACKFILL_LIMIT
                         )
+                has_examples = (pre_count + backfilled) > 0
+            else:
+                has_examples = store.count() > 0
             if backfilled > 0:
                 # Fire the toast after releasing the index lock: show_toast can
                 # block (WinRT backend) and must not extend the lock hold.
                 notify_memory_learned(backfilled)
-            if store.count() == 0:
+            if not has_examples:
                 return None, (thresholds or None), None
             query = build_retrieval_query(
                 staging_pdf,
@@ -369,6 +375,7 @@ class ScanSortPipeline:
                 # The coordinator already embedded a text layer when OCR is on;
                 # do not run a second full Tesseract pass for the query.
                 allow_ocr_skim=not cfg.ocr_enabled,
+                reader=reader,
             )
             if not query.strip():
                 return None, (thresholds or None), None

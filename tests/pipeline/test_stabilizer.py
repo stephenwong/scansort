@@ -244,3 +244,36 @@ def test_wait_for_file_stability_resets_last_size_on_empty(tmp_path: Path):
         # Must have required 3 polls total (0 bytes, 100 bytes once, 100 bytes twice),
         # NOT declared stable on poll 2
         assert poll_count >= 3
+
+
+def test_is_file_locked_avoids_pre_open_exists_and_is_dir(tmp_path: Path, monkeypatch):
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"hello")
+    missing = tmp_path / "missing.pdf"
+    folder = tmp_path / "dir"
+    folder.mkdir()
+
+    targets = {pdf, missing, folder}
+    orig_exists = Path.exists
+    orig_is_dir = Path.is_dir
+
+    def _guard_exists(self, *args, **kwargs):
+        if self in targets:
+            raise AssertionError(
+                "is_file_locked should open directly without Path.exists"
+            )
+        return orig_exists(self, *args, **kwargs)
+
+    def _guard_is_dir(self, *args, **kwargs):
+        if self in targets:
+            raise AssertionError(
+                "is_file_locked should open directly without Path.is_dir"
+            )
+        return orig_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", _guard_exists)
+    monkeypatch.setattr(Path, "is_dir", _guard_is_dir)
+
+    assert is_file_locked(pdf) is False
+    assert is_file_locked(missing) is True
+    assert is_file_locked(folder) is True

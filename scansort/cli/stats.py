@@ -3,10 +3,12 @@
 import argparse
 import collections
 import json
+import sys
+from collections.abc import Iterable
 from typing import Any
 
 from scansort.cli.args import CliArgs
-from scansort.cli.history import load_history_records, safe_str
+from scansort.cli.history import iter_history_records, safe_str
 from scansort.core.config import get_default_app_dir
 from scansort.core.constants import (
     HISTORY_JSONL_NAME,
@@ -19,9 +21,9 @@ from scansort.core.constants import (
 from scansort.logging.cost import calculate_gemini_cost
 
 
-def _calculate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
+def _calculate_metrics(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Compute aggregate statistics, token counts, and costs from audit records."""
-    total_scans = len(records)
+    total_scans = 0
     status_counts: dict[str, int] = collections.defaultdict(int)
     folder_counts: dict[str, int] = collections.defaultdict(int)
     doc_type_counts: dict[str, int] = collections.defaultdict(int)
@@ -31,12 +33,18 @@ def _calculate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     total_cost_usd = 0.0
 
     for r in records:
+        total_scans += 1
         status = safe_str(r.get("status"), "UNKNOWN").upper()
         status_counts[status] += 1
 
         folder = r.get("destination_folder")
-        if folder and not folder.lower().startswith(REVIEW_NEEDED_DIR.lower()):
-            folder_counts[folder] += 1
+        if folder:
+            folder_lower = folder.lower()
+            review_lower = REVIEW_NEEDED_DIR.lower()
+            if folder_lower != review_lower and not folder_lower.startswith(
+                (f"{review_lower}/", f"{review_lower}\\")
+            ):
+                folder_counts[folder] += 1
 
         doc_type = r.get("document_type")
         if doc_type:
@@ -148,14 +156,14 @@ def handle_stats(parsed: argparse.Namespace) -> int:
     app_dir = get_default_app_dir()
     history_file = app_dir / HISTORY_JSONL_NAME
 
-    records = load_history_records(history_file)
-    if records is None:
+    try:
+        metrics = _calculate_metrics(iter_history_records(history_file))
+    except OSError as e:
+        print(f"Error reading history file: {e}", file=sys.stderr)
         return 1
-    if not records:
+    if metrics["total_scans"] == 0:
         print("No filing history found.")
         return 0
-
-    metrics = _calculate_metrics(records)
     memory, mem_status = _memory_overview()
     memory["status"] = mem_status
     metrics["memory"] = memory

@@ -217,3 +217,75 @@ def test_preview_handles_pypdf_deprecation_error(tmp_path: Path, monkeypatch):
     )
     with pytest.raises(ValueError, match="unreadable"):
         prepare_pdf_for_classification(pdf_path, max_pages=4, max_bytes=10)
+
+
+def test_image_is_blank_downscales_before_grayscale_and_skips_second_stat(monkeypatch):
+    from PIL import Image
+
+    from scansort.document.preview import _image_is_blank
+
+    convert_sizes: list[tuple[int, int]] = []
+    orig_convert = Image.Image.convert
+
+    def _spy_convert(self, mode=None, *args, **kwargs):
+        if mode == "L":
+            convert_sizes.append(self.size)
+        return orig_convert(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "convert", _spy_convert)
+    monkeypatch.setattr(
+        "PIL.ImageStat.Stat",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("ImageStat.Stat should not recompute histogram")
+        ),
+    )
+
+    blank_img = Image.new("RGB", (2000, 2400), (255, 255, 255))
+    try:
+        assert _image_is_blank(blank_img) is True
+    finally:
+        blank_img.close()
+
+    assert convert_sizes
+    assert max(convert_sizes[0]) <= 512
+
+    inked_img = Image.new("RGB", (2000, 2400), (255, 255, 255))
+    try:
+        for x in range(400, 1200):
+            for y in range(400, 600, 20):
+                inked_img.putpixel((x, y), (0, 0, 0))
+        assert _image_is_blank(inked_img) is False
+    finally:
+        inked_img.close()
+
+
+def test_slice_pdf_pages_uses_pikepdf_not_pypdf(tmp_path: Path):
+    """_slice_pdf_pages runs via pikepdf without constructing pypdf.PdfWriter."""
+    from unittest.mock import patch
+
+    from scansort.document.preview import _slice_pdf_pages
+
+    src = tmp_path / "eight.pdf"
+    writer = PdfWriter()
+    for _ in range(8):
+        writer.add_blank_page(width=72, height=72)
+    with open(src, "wb") as f:
+        writer.write(f)
+
+    with (
+        patch(
+            "pypdf.PdfWriter",
+            side_effect=AssertionError(
+                "pypdf.PdfWriter should not be used for slicing"
+            ),
+        ),
+        patch(
+            "scansort.document.preview.PdfWriter",
+            side_effect=AssertionError("PdfWriter should not be used for slicing"),
+            create=True,
+        ),
+    ):
+        sliced_bytes = _slice_pdf_pages(src, 4)
+
+    out_reader = PdfReader(io.BytesIO(sliced_bytes))
+    assert len(out_reader.pages) == 4

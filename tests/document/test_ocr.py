@@ -369,12 +369,23 @@ def test_ocr_pdf_inplace_wraps_writer_append_errors(tmp_path: Path):
     pdf = _make_image_only_pdf(tmp_path)
     fake_writer = MagicMock()
     fake_writer.return_value.append.side_effect = PyPdfError("clone failed")
+    fake_tesseract = MagicMock()
+    fake_tesseract.Output.DICT = "dict"
+    fake_tesseract.image_to_data.return_value = {
+        "text": ["Invoice"],
+        "conf": ["90"],
+        "left": [10],
+        "top": [10],
+        "width": [20],
+        "height": [12],
+    }
 
     with (
         patch(
             "scansort.document.ocr.resolve_tesseract_cmd",
             return_value=Path("/usr/bin/tesseract"),
         ),
+        patch("scansort.document.ocr.pytesseract", fake_tesseract),
         patch("scansort.document.ocr.PdfWriter", fake_writer),
         pytest.raises(OcrError, match="Could not reparse"),
     ):
@@ -702,3 +713,58 @@ def test_ocr_pdf_inplace_processes_image_page_in_mixed_pdf(tmp_path: Path):
     reader = PdfReader(io.BytesIO(pdf.read_bytes()))
     assert "Hello searchable digital world" in reader.pages[0].extract_text()
     assert "Invoice" in reader.pages[1].extract_text()
+
+
+def test_ocr_pdf_inplace_skips_writer_clone_when_no_words_found(tmp_path: Path):
+    """When Tesseract finds no words on an image page, PdfWriter must not clone pages."""
+    pdf = _make_image_only_pdf(tmp_path, "empty_ocr.pdf")
+    fake_tesseract = MagicMock()
+    fake_tesseract.Output.DICT = "dict"
+    fake_tesseract.image_to_data.return_value = {
+        "text": ["", "   "],
+        "conf": ["-1", "-1"],
+        "left": [0, 0],
+        "top": [0, 0],
+        "width": [0, 0],
+        "height": [0, 0],
+    }
+
+    with (
+        patch(
+            "scansort.document.ocr.resolve_tesseract_cmd",
+            return_value=Path("/usr/bin/tesseract"),
+        ),
+        patch("scansort.document.ocr.pytesseract", fake_tesseract),
+        patch(
+            "scansort.document.ocr.PdfWriter",
+            side_effect=AssertionError(
+                "PdfWriter should not clone when no words found"
+            ),
+        ),
+    ):
+        target, confidence = ocr_pdf_inplace(pdf)
+
+    assert target == pdf
+    assert confidence is None
+
+
+def test_ocr_overlay_deduplicates_tf_and_compresses_stream():
+    """Same-size OCR words emit a single Tf operator and compress the overlay stream."""
+    from scansort.document.ocr import _append_text_layer, _build_overlay_stream
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612.0, height=792.0)
+    words = [
+        (10, 10, 50, 20, "Hello"),
+        (70, 10, 50, 20, "World"),
+        (130, 10, 50, 20, "Scan"),
+    ]
+    raw = _build_overlay_stream(words, (612, 792), page)
+    assert raw.count(b" Tf") == 1
+
+    _append_text_layer(writer, page, words, (612, 792))
+    buf = io.BytesIO()
+    writer.write(buf)
+    reader = PdfReader(io.BytesIO(buf.getvalue()))
+    raw_contents = reader.pages[0]["/Contents"].get_object()
+    assert raw_contents.get("/Filter") == "/FlateDecode"

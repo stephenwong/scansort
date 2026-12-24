@@ -42,10 +42,15 @@ class OcrBackfillResult:
     skipped: int = 0
 
 
-def _collect_pdfs(targets: Sequence[Path], documents_root: Path) -> list[Path]:
+def _collect_pdfs(
+    targets: Sequence[Path],
+    documents_root: Path,
+    excluded_dirs: Sequence[Path] = (),
+) -> list[Path]:
     """Return de-duplicated PDF paths from explicit targets or the documents root."""
     seen: set[Path] = set()
     result: list[Path] = []
+    excluded_resolved = {d.resolve() for d in excluded_dirs}
 
     def _add(candidate: Path) -> None:
         resolved = candidate.resolve()
@@ -53,6 +58,7 @@ def _collect_pdfs(targets: Sequence[Path], documents_root: Path) -> list[Path]:
             resolved not in seen
             and resolved.is_file()
             and resolved.suffix.lower() == ".pdf"
+            and not any(resolved.is_relative_to(ex) for ex in excluded_resolved)
         ):
             seen.add(resolved)
             result.append(resolved)
@@ -61,17 +67,44 @@ def _collect_pdfs(targets: Sequence[Path], documents_root: Path) -> list[Path]:
     for root in roots:
         if root.is_dir():
             resolved_root = root.resolve()
-            for candidate in sorted(root.rglob("*")):
-                if candidate.suffix.lower() != ".pdf":
+            stack: list[Path] = [root]
+            while stack:
+                current = stack.pop()
+                try:
+                    with os.scandir(current) as it:
+                        entries = sorted(it, key=lambda e: e.name)
+                except OSError:
                     continue
-                if candidate.is_symlink() or not candidate.resolve().is_relative_to(
-                    resolved_root
-                ):
-                    continue
-                _add(candidate)
+                subdirs: list[Path] = []
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    entry_path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        try:
+                            resolved_dir = entry_path.resolve()
+                        except OSError:
+                            continue
+                        if (
+                            resolved_dir in excluded_resolved
+                            or not resolved_dir.is_relative_to(resolved_root)
+                        ):
+                            continue
+                        subdirs.append(entry_path)
+                    elif entry.name.lower().endswith(".pdf") and entry.is_file(
+                        follow_symlinks=False
+                    ):
+                        try:
+                            resolved_file = entry_path.resolve()
+                        except OSError:
+                            continue
+                        if resolved_file.is_relative_to(resolved_root):
+                            _add(resolved_file)
+                # Push in reverse sorted order so LIFO yields sorted traversal.
+                stack.extend(reversed(subdirs))
         else:
             _add(root)
-    return result
+    return sorted(result)
 
 
 def _relative_folder(pdf: Path, documents_root: Path) -> str:
@@ -123,12 +156,11 @@ def run_ocr_backfill(
     result = OcrBackfillResult()
 
     review_dir = resolve_destination_dir(config.documents_root, config.fallback_folder)
-    candidates = _collect_pdfs(list(targets or []), config.documents_root)
-    candidates = [
-        pdf
-        for pdf in candidates
-        if not pdf.is_relative_to(review_dir) and pdf != review_dir
-    ]
+    candidates = _collect_pdfs(
+        list(targets or []),
+        config.documents_root,
+        excluded_dirs=(review_dir,),
+    )
 
     attempted = 0
     for pdf in candidates:

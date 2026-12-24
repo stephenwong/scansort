@@ -325,7 +325,8 @@ scansort/
 | :--- | :--- |
 | [google-genai](https://pypi.org/project/google-genai/) | Multimodal Gemini AI client for document classification |
 | [watchfiles](https://pypi.org/project/watchfiles/) | Rust-powered filesystem watcher (wraps `notify` crate) |
-| [pypdf](https://pypi.org/project/pypdf/) | PDF page rotation and metadata embedding |
+| [pikepdf](https://pypi.org/project/pikepdf/) | Fast PDF page rotation, XMP/DocInfo metadata embedding, and preview slicing |
+| [pypdf](https://pypi.org/project/pypdf/) | PDF text extraction, blank-page inspection, and OCR text-layer embedding |
 | [img2pdf](https://pypi.org/project/img2pdf/) / [Pillow](https://pypi.org/project/pillow/) | Lossless image-to-PDF conversion |
 | [pystray](https://pypi.org/project/pystray/) | Cross-platform system tray integration |
 | [pydantic](https://pypi.org/project/pydantic/) | Configuration validation and structured AI response models |

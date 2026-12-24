@@ -22,7 +22,11 @@ from scansort.core.constants import (
     STATUS_UNDONE,
     UNDONE_PREFIX,
 )
-from scansort.core.fs import interprocess_file_lock, resolve_collision
+from scansort.core.fs import (
+    interprocess_file_lock,
+    iter_lines_reversed,
+    resolve_collision,
+)
 from scansort.logging import AuditLogger
 
 logger = logging.getLogger(__name__)
@@ -40,46 +44,43 @@ def _find_last_reversible_record(jsonl_path: Path) -> dict[str, object] | None:
     if not jsonl_path.exists():
         return None
 
+    undone_destinations: set[str] = set()
+
     try:
-        lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+        for line in iter_lines_reversed(jsonl_path):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+                if not isinstance(record, dict):
+                    continue
+                status = record.get("status")
+                dest_p = record.get("destination_path")
+                if not dest_p:
+                    continue
+                norm_dest = os.path.normcase(os.path.normpath(str(dest_p)))
+                if status == STATUS_UNDONE:
+                    undone_destinations.add(norm_dest)
+                elif status in REVERSIBLE_STATUSES:
+                    if norm_dest in undone_destinations:
+                        continue
+                    if not record.get("original_path"):
+                        logger.debug(
+                            "Skipping record without original_path during undo search."
+                        )
+                        continue
+                    if not Path(str(dest_p)).is_file():
+                        logger.debug(
+                            "Skipping missing file %s during undo search.", dest_p
+                        )
+                        continue
+                    return record
+            except json.JSONDecodeError:
+                continue
     except (OSError, UnicodeError) as e:
         logger.warning("Error reading history file at %s: %s", jsonl_path, e)
         return None
-
-    if not lines:
-        return None
-
-    undone_destinations: set[str] = set()
-
-    for line in reversed(lines):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            record = json.loads(stripped)
-            if not isinstance(record, dict):
-                continue
-            status = record.get("status")
-            dest_p = record.get("destination_path")
-            if not dest_p:
-                continue
-            norm_dest = os.path.normcase(os.path.normpath(str(dest_p)))
-            if status == STATUS_UNDONE:
-                undone_destinations.add(norm_dest)
-            elif status in REVERSIBLE_STATUSES:
-                if norm_dest in undone_destinations:
-                    continue
-                if not record.get("original_path"):
-                    logger.debug(
-                        "Skipping record without original_path during undo search."
-                    )
-                    continue
-                if not Path(str(dest_p)).is_file():
-                    logger.debug("Skipping missing file %s during undo search.", dest_p)
-                    continue
-                return record
-        except json.JSONDecodeError:
-            continue
 
     return None
 

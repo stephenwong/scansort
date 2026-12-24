@@ -322,8 +322,14 @@ def test_log_scan_local_time_always_australia_sydney(tmp_path, monkeypatch):
     sydney_tz = ZoneInfo("Australia/Sydney")
 
     # 2026-01-31T13:30Z == 2026-02-01 00:30 Sydney (AEDT, UTC+11).
-    frozen = _dt.fromisoformat("2026-01-31T13:30:00+00:00").astimezone(sydney_tz)
-    monkeypatch.setattr(audit_module, "sydney_now", lambda: frozen)
+    frozen_utc = _dt.fromisoformat("2026-01-31T13:30:00+00:00")
+
+    class _FrozenDateTime(_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen_utc if tz is None else frozen_utc.astimezone(tz)
+
+    monkeypatch.setattr(audit_module, "datetime", _FrozenDateTime)
 
     jsonl_path = tmp_path / "history.jsonl"
     logger = AuditLogger(jsonl_path=jsonl_path, csv_path=tmp_path / "history.csv")
@@ -367,3 +373,20 @@ def test_log_scan_survives_unserializable_value(tmp_path: Path):
     assert csv_path.exists()
     entry = json.loads(jsonl_path.read_text(encoding="utf-8").strip())
     assert entry["status"] == "SUCCESS"
+
+
+def test_ensure_csv_headers_skips_repeat_lock_when_bootstrapped(tmp_path: Path):
+    """log_scan holds interprocess_file_lock per CSV append to avoid migration races."""
+    jsonl_path = tmp_path / "history.jsonl"
+    csv_path = tmp_path / "history.csv"
+    logger_ = AuditLogger(jsonl_path=jsonl_path, csv_path=csv_path)
+
+    with patch(
+        "scansort.logging.audit.interprocess_file_lock",
+        side_effect=lambda *a, **kw: __import__("contextlib").nullcontext(),
+    ) as mock_lock:
+        logger_.log_scan({"status": "SUCCESS", "sha256": "1"})
+        logger_.log_scan({"status": "SUCCESS", "sha256": "2"})
+        logger_.log_scan({"status": "SUCCESS", "sha256": "3"})
+
+    assert mock_lock.call_count == 3

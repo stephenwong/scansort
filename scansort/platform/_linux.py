@@ -44,6 +44,6 @@ def xdg_file_has_markers(path: Path, *markers: str) -> bool:
         return False
     try:
         content = path.read_text(encoding="utf-8")
-    except OSError:
+    except OSError, UnicodeDecodeError:
         return False
     return all(marker in content for marker in markers)

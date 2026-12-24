@@ -416,3 +416,38 @@ def test_watcher_resweeps_file_that_grew_before_first_wake(tmp_path: Path):
         watcher._run_watch_cycle(inbox, threading.Event())
 
     assert file_queue.qsize() == 2
+
+
+def test_sweep_preexisting_files_uses_scandir(tmp_path: Path, monkeypatch):
+    import os
+
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    (inbox / "scan1.pdf").write_bytes(b"%PDF-1.4")
+    (inbox / "_undone_old.pdf").write_bytes(b"%PDF-1.4")
+    (inbox / "subdir").mkdir()
+
+    scandir_calls = 0
+    real_scandir = os.scandir
+
+    def _spy_scandir(path):
+        nonlocal scandir_calls
+        scandir_calls += 1
+        return real_scandir(path)
+
+    monkeypatch.setattr("scansort.pipeline.watcher.os.scandir", _spy_scandir)
+    monkeypatch.setattr(
+        Path,
+        "iterdir",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("sweep should use os.scandir instead of Path.iterdir")
+        ),
+    )
+
+    fq = queue.Queue()
+    watcher = DropFolderWatcher(watch_folder=inbox, file_queue=fq)
+    watcher._sweep_preexisting_files(inbox)
+
+    assert scandir_calls == 1
+    assert fq.qsize() == 1
+    assert fq.get_nowait() == inbox / "scan1.pdf"

@@ -113,3 +113,27 @@ def test_add_folder_hint_creates_and_updates_mappings(tmp_path: Path):
     # Verify on-disk persistence
     disk_hints = load_folder_hints(hints_file)
     assert disk_hints == res
+
+
+def test_load_folder_hints_caches_until_file_changes(tmp_path: Path, monkeypatch):
+    from scansort.classification.hints import add_folder_hint
+
+    hints_file = tmp_path / "folder_hints.json"
+    hints_file.write_text('{"Utilities": ["power"]}\n', encoding="utf-8")
+
+    read_calls = 0
+    orig_read_text = Path.read_text
+
+    def _spy_read(self, *args, **kwargs):
+        nonlocal read_calls
+        if self == hints_file:
+            read_calls += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _spy_read)
+    assert load_folder_hints(hints_file) == {"Utilities": ["power"]}
+    assert load_folder_hints(hints_file) == {"Utilities": ["power"]}
+    assert read_calls == 1
+
+    add_folder_hint("Utilities", ["water"], hints_path=hints_file)
+    assert load_folder_hints(hints_file) == {"Utilities": ["power", "water"]}

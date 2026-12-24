@@ -464,3 +464,36 @@ def test_backfill_does_not_audit_when_no_text_embedded(tmp_path: Path):
     assert not (app_dir / "history.jsonl").exists()
     assert pdf.read_bytes() == b"%PDF-1.4 scan"
     assert any("No searchable text" in line for line in printed)
+
+
+def test_backfill_skips_second_needs_ocr_when_stat_unchanged_and_prunes_review_dir(
+    tmp_path: Path,
+):
+    """When file stat is unchanged between discovery and lock acquisition, needs_ocr runs once."""
+    cfg = _make_cfg(tmp_path)
+    pdf = _write_pdf(cfg.documents_root / "Finances" / "scan.pdf")
+    review_dir = cfg.documents_root / "_Review_Needed"
+    review_dir.mkdir(parents=True)
+    _write_pdf(review_dir / "ignored_review.pdf")
+    app_dir = tmp_path / "app"
+
+    def _fake_ocr(src, *, language=None, output_path=None):
+        if output_path is not None:
+            output_path.write_bytes(b"%PDF-1.4 ocr")
+        return (pdf.resolve(), 95.0)
+
+    with (
+        patch(
+            "scansort.pipeline.ocr_backfill.needs_ocr", return_value=True
+        ) as mock_needs,
+        patch(
+            "scansort.pipeline.ocr_backfill.ocr_pdf_inplace",
+            side_effect=_fake_ocr,
+        ),
+    ):
+        result = run_ocr_backfill(cfg, app_dir)
+
+    assert result.processed == [pdf.resolve()]
+    # Only the non-review PDF should be inspected (pruned _Review_Needed never scanned).
+    assert mock_needs.call_count == 2
+    assert mock_needs.call_args_list[0].args[0] == pdf.resolve()

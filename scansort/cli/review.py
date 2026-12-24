@@ -136,11 +136,12 @@ def _run_cli_review(
                             docs_root=config.documents_root,
                         )
                         print(f"Dismissed {item.filename}.\n")
+                        break
                     except (OSError, ValueError) as e:
                         print(f"Error dismissing document: {e}\n", file=sys.stderr)
                 else:
                     print("Dismiss cancelled.\n")
-                break
+                continue
 
             target_folder = ""
             if choice == "1":

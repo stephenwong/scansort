@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -284,13 +285,19 @@ class FolderMapper:
         return None
 
     def _entry_is_discoverable(self, entry: Path) -> bool:
-        """Mirror the live-scan predicates for a cached taxonomy entry."""
+        """Mirror the live-scan predicates for a cached taxonomy entry in one stat."""
         try:
-            if not entry.is_dir() or entry.is_symlink() or entry.is_junction():
-                return False
-            return not _is_hidden_directory(entry)
+            st = os.lstat(entry)
         except OSError:
             return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if sys.platform == "win32":
+            attrs = getattr(st, "st_file_attributes", 0)
+            # 0x400 = FILE_ATTRIBUTE_REPARSE_POINT (junctions/symlinks)
+            if attrs & (FILE_ATTRIBUTE_HIDDEN | 0x400):
+                return False
+        return True
 
     def _prune_discoverable(self, folders: list[Any]) -> list[str]:
         """Drop cached entries that no longer exist or became symlinks/hidden."""

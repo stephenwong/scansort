@@ -1,6 +1,7 @@
 """Log inspection, streaming, and maintenance CLI subcommand handler."""
 
 import argparse
+import itertools
 import os
 import sys
 import time
@@ -9,6 +10,7 @@ from pathlib import Path
 from scansort.cli.args import CliArgs
 from scansort.core.config import get_default_app_dir
 from scansort.core.constants import LOG_FILENAME
+from scansort.core.fs import iter_lines_reversed
 
 _LEVEL_SEVERITY = {
     "DEBUG": 10,
@@ -84,6 +86,10 @@ def _follow_log(log_file: Path, min_severity: int | None) -> None:
             # Fresh file, rotation, or truncation: read from the beginning.
             inode = stat.st_ino
             position = 0
+        elif stat.st_size == position:
+            first_iteration = False
+            time.sleep(0.2)
+            continue
 
         try:
             with open(log_file, encoding="utf-8", errors="replace") as f:
@@ -141,24 +147,36 @@ def handle_logs(parsed: argparse.Namespace) -> int:
             print(f"Error reading log file: {e}", file=sys.stderr)
             return 1
 
+    count = args.lines
+    if min_severity is None:
+        if count <= 0:
+            if not log_file.exists():
+                print(f"Error reading log file: {log_file}", file=sys.stderr)
+                return 1
+            return 0
+        try:
+            tail_lines = list(itertools.islice(iter_lines_reversed(log_file), count))
+        except OSError as e:
+            print(f"Error reading log file: {e}", file=sys.stderr)
+            return 1
+        for line in reversed(tail_lines):
+            print(line)
+        sys.stdout.flush()
+        return 0
+
     try:
         with open(log_file, encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
+            filtered = []
+            last_matched = False
+            for line in f:
+                last_matched, emit = _line_passes(line, min_severity, last_matched)
+                if emit:
+                    filtered.append(line)
     except OSError as e:
         print(f"Error reading log file: {e}", file=sys.stderr)
         return 1
 
-    if min_severity is not None:
-        filtered = []
-        last_matched = False
-        for line in lines:
-            last_matched, emit = _line_passes(line, min_severity, last_matched)
-            if emit:
-                filtered.append(line)
-        lines = filtered
-
-    count = args.lines
-    display_lines = lines[-count:] if count > 0 else []
+    display_lines = filtered[-count:] if count > 0 else []
     for line in display_lines:
         print(line, end="")
     sys.stdout.flush()

@@ -1,73 +1,47 @@
 """Document classification, Gemini multimodal API client, taxonomy mapping, and hints."""
 
-from scansort.classification.client import GeminiClassifier
-from scansort.classification.doctor import (
-    DoctorFinding,
-    DoctorReport,
-    apply_doctor_action,
-    render_doctor_report,
-    run_doctor,
-)
-from scansort.classification.hints import (
-    add_folder_hint,
-    get_default_hints_path,
-    load_folder_hints,
-    normalize_folder_key,
-    save_folder_hints,
-)
-from scansort.classification.memory import (
-    MemoryExample,
-    MemoryStore,
-    build_retrieval_query,
-    compute_folder_thresholds,
-    format_examples_for_prompt,
-    memory_db_path_for,
-    memory_lock_path_for,
-    memory_summary,
-    propose_hint_keywords,
-    rebuild_memory,
-)
-from scansort.classification.models import (
-    DocumentClassification,
-    GeminiClassificationResponse,
-    sanitize_date,
-    sanitize_description,
-)
-from scansort.classification.taxonomy import (
-    DEFAULT_IGNORED_FOLDERS,
-    FolderMapper,
-    format_taxonomy_for_prompt,
-    scan_documents_folders,
-)
+import importlib
 
-__all__ = [
-    "GeminiClassifier",
-    "DocumentClassification",
-    "GeminiClassificationResponse",
-    "sanitize_date",
-    "sanitize_description",
-    "FolderMapper",
-    "format_taxonomy_for_prompt",
-    "scan_documents_folders",
-    "DEFAULT_IGNORED_FOLDERS",
-    "load_folder_hints",
-    "save_folder_hints",
-    "add_folder_hint",
-    "normalize_folder_key",
-    "get_default_hints_path",
-    "MemoryExample",
-    "MemoryStore",
-    "build_retrieval_query",
-    "compute_folder_thresholds",
-    "format_examples_for_prompt",
-    "memory_db_path_for",
-    "memory_lock_path_for",
-    "memory_summary",
-    "propose_hint_keywords",
-    "rebuild_memory",
-    "DoctorFinding",
-    "DoctorReport",
-    "run_doctor",
-    "render_doctor_report",
-    "apply_doctor_action",
-]
+_LAZY_EXPORTS: dict[str, str] = {
+    "GeminiClassifier": "scansort.classification.client",
+    "DocumentClassification": "scansort.classification.models",
+    "GeminiClassificationResponse": "scansort.classification.models",
+    "sanitize_date": "scansort.classification.models",
+    "sanitize_description": "scansort.classification.models",
+    "FolderMapper": "scansort.classification.taxonomy",
+    "format_taxonomy_for_prompt": "scansort.classification.taxonomy",
+    "scan_documents_folders": "scansort.classification.taxonomy",
+    "DEFAULT_IGNORED_FOLDERS": "scansort.classification.taxonomy",
+    "load_folder_hints": "scansort.classification.hints",
+    "save_folder_hints": "scansort.classification.hints",
+    "add_folder_hint": "scansort.classification.hints",
+    "normalize_folder_key": "scansort.classification.hints",
+    "get_default_hints_path": "scansort.classification.hints",
+    "MemoryExample": "scansort.classification.memory",
+    "MemoryStore": "scansort.classification.memory",
+    "build_retrieval_query": "scansort.classification.memory",
+    "compute_folder_thresholds": "scansort.classification.memory",
+    "format_examples_for_prompt": "scansort.classification.memory",
+    "memory_db_path_for": "scansort.classification.memory",
+    "memory_lock_path_for": "scansort.classification.memory",
+    "memory_summary": "scansort.classification.memory",
+    "propose_hint_keywords": "scansort.classification.memory",
+    "rebuild_memory": "scansort.classification.memory",
+    "DoctorFinding": "scansort.classification.doctor",
+    "DoctorReport": "scansort.classification.doctor",
+    "run_doctor": "scansort.classification.doctor",
+    "render_doctor_report": "scansort.classification.doctor",
+    "apply_doctor_action": "scansort.classification.doctor",
+}
+
+
+def __getattr__(name: str) -> object:
+    module_path = _LAZY_EXPORTS.get(name)
+    if module_path is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(module_path), name)
+    globals()[name] = value
+    return value
+
+
+__all__ = list(_LAZY_EXPORTS)

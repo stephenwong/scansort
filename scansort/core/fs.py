@@ -188,3 +188,38 @@ def open_in_file_manager(path: Path) -> bool:
     except OSError as e:
         logger.warning("Failed to open %s in file manager: %s", path, e)
         return False
+
+
+def iter_lines_reversed(path: Path, chunk_size: int = 65536) -> Iterator[str]:
+    """Yield lines from ``path`` from last to first without loading the file."""
+    try:
+        with open(path, "rb") as f:
+            if not hasattr(f, "seek"):
+                lines = list(f)
+                for raw in reversed(lines):
+                    if isinstance(raw, bytes):
+                        yield raw.rstrip(b"\r\n").decode("utf-8", errors="replace")
+                    else:
+                        yield str(raw).rstrip("\r\n")
+                return
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            if pos == 0:
+                return
+            buffer = b""
+            at_eof = True
+            while pos > 0:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                f.seek(pos)
+                data = f.read(read_size) + buffer
+                parts = data.split(b"\n")
+                buffer = parts[0]
+                end_idx = len(parts) - 1 if at_eof and parts[-1] == b"" else len(parts)
+                at_eof = False
+                for raw in reversed(parts[1:end_idx]):
+                    yield raw.rstrip(b"\r").decode("utf-8", errors="replace")
+            if buffer:
+                yield buffer.rstrip(b"\r").decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return

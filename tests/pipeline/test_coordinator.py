@@ -1409,3 +1409,60 @@ def test_process_file_multipage_pdf_archives_all_pages(tmp_path: Path):
     dest = pipeline.process_file(scan)
     assert dest is not None and dest.exists()
     assert len(PdfReader(io.BytesIO(dest.read_bytes())).pages) == 6
+
+
+def test_process_file_reuses_single_parsed_pdf_across_stages(tmp_path: Path):
+    """Read-only process_file stages share a single PdfReader instead of re-parsing."""
+    from pypdf import PdfReader as RealPdfReader
+
+    inbox = tmp_path / "Inbox"
+    inbox.mkdir()
+    docs_root = tmp_path / "Documents"
+    (docs_root / "Utilities").mkdir(parents=True)
+    app_dir = tmp_path / "appdata"
+
+    cfg = AppConfig(watch_folder=inbox, documents_root=docs_root, dry_run=False)
+    mock_classifier = _make_classifier()
+    mock_classifier.classify_document.return_value = DocumentClassification(
+        document_date="260901",
+        description="Electric_Bill",
+        target_folder="Utilities",
+        confidence=0.95,
+        orientation_correction=0,
+        document_type="Invoice",
+        summary="Monthly electricity invoice",
+    )
+    pipeline = ScanSortPipeline(config=cfg, app_dir=app_dir, classifier=mock_classifier)
+
+    # Create a real non-blank PDF with text so memory retrieval + blank check inspect it.
+    from pypdf import PdfWriter
+
+    from scansort.document.ocr import _append_text_layer
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612.0, height=792.0)
+    _append_text_layer(
+        writer,
+        page,
+        [(50, 50, 200, 20, "Monthly electricity invoice account balance due")],
+        (612, 792),
+    )
+    scan = inbox / "bill.pdf"
+    with open(scan, "wb") as f:
+        writer.write(f)
+
+    parse_count = 0
+
+    def _counting_reader(*args, **kwargs):
+        nonlocal parse_count
+        parse_count += 1
+        return RealPdfReader(*args, **kwargs)
+
+    with (
+        patch("scansort.document.preview.PdfReader", side_effect=_counting_reader),
+        patch("scansort.classification.memory.PdfReader", side_effect=_counting_reader),
+    ):
+        dest = pipeline.process_file(scan)
+
+    assert dest is not None and dest.exists()
+    assert parse_count <= 1

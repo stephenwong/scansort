@@ -1042,3 +1042,54 @@ def test_file_reviewed_item_move_cleanup_failure_does_not_mask_error(tmp_path: P
             history_csv=app_dir / HISTORY_CSV_NAME,
             lock_path=app_dir / "operations.lock",
         )
+
+
+def test_get_review_queue_skips_history_when_review_dir_empty(tmp_path: Path):
+    docs = tmp_path / "Documents"
+    (docs / "_Review_Needed").mkdir(parents=True)
+    history = tmp_path / HISTORY_JSONL_NAME
+    history.write_text('{"destination_path": "unused.pdf"}\n', encoding="utf-8")
+
+    with patch(
+        "scansort.pipeline.review._load_history_index",
+        side_effect=AssertionError(
+            "history should not be read when review dir is empty"
+        ),
+    ):
+        assert (
+            get_review_queue(
+                docs_root=docs, fallback_folder="_Review_Needed", history_path=history
+            )
+            == []
+        )
+
+
+def test_load_history_index_does_not_call_path_resolve(tmp_path: Path):
+    from scansort.pipeline.review import _load_history_index
+
+    history = tmp_path / HISTORY_JSONL_NAME
+    history.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "destination_path": str(
+                        tmp_path / f"Documents/_Review_Needed/f{i}.pdf"
+                    ),
+                    "new_filename": f"f{i}.pdf",
+                }
+            )
+            for i in range(5)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with patch.object(
+        Path,
+        "resolve",
+        side_effect=AssertionError("_load_history_index must not call Path.resolve"),
+    ):
+        path_map, name_map = _load_history_index(history)
+
+    assert len(path_map) == 5
+    assert len(name_map) == 5

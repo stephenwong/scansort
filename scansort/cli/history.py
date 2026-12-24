@@ -3,12 +3,50 @@
 import argparse
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from scansort.cli.args import CliArgs
 from scansort.core.config import get_default_app_dir
 from scansort.core.constants import HISTORY_JSONL_NAME, REVIEW_NEEDED_DIR
+from scansort.core.fs import iter_lines_reversed
+
+
+def iter_history_records(
+    history_path: Path, *, reverse: bool = False
+) -> Iterator[dict[str, Any]]:
+    """Stream parsed dict records from *history_path* (raises ``OSError`` on failure)."""
+    try:
+        if not history_path.exists() or history_path.stat().st_size == 0:
+            return
+    except FileNotFoundError:
+        return
+
+    if reverse:
+        for line in iter_lines_reversed(history_path):
+            clean = line.strip()
+            if not clean:
+                continue
+            try:
+                parsed = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                yield parsed
+        return
+
+    with open(history_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            clean = line.strip()
+            if not clean:
+                continue
+            try:
+                parsed = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                yield parsed
 
 
 def load_history_records(history_path: Path) -> list[dict[str, Any]] | None:
@@ -17,28 +55,11 @@ def load_history_records(history_path: Path) -> list[dict[str, Any]] | None:
     Returns ``None`` when the file exists but cannot be read (I/O failure), so
     callers can distinguish a genuine read error from an empty history (F23).
     """
-    records: list[dict[str, Any]] = []
     try:
-        if not history_path.exists() or history_path.stat().st_size == 0:
-            return []
-        with open(history_path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                clean = line.strip()
-                if not clean:
-                    continue
-                try:
-                    parsed = json.loads(clean)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict):
-                    records.append(parsed)
-    except FileNotFoundError:
-        return []
+        return list(iter_history_records(history_path))
     except OSError as e:
         print(f"Error reading history file: {e}", file=sys.stderr)
         return None
-
-    return records
 
 
 def safe_str(val: Any, default: str = "") -> str:
@@ -60,43 +81,34 @@ def handle_history(parsed: argparse.Namespace) -> int:
     app_dir = get_default_app_dir()
     history_file = app_dir / HISTORY_JSONL_NAME
 
-    records = load_history_records(history_file)
-    if records is None:
+    limit = args.limit if args.limit is not None else 20
+    clean_status = args.status.strip().upper() if args.status else None
+    query = args.search.strip().lower() if args.search else None
+
+    records: list[dict[str, Any]] = []
+    any_records = False
+    try:
+        for record in iter_history_records(history_file, reverse=not args.reverse):
+            any_records = True
+            if clean_status and safe_str(record.get("status")).upper() != clean_status:
+                continue
+            if query and not (
+                query in safe_str(record.get("original_filename")).lower()
+                or query in safe_str(record.get("new_filename")).lower()
+                or query in safe_str(record.get("summary")).lower()
+                or query in safe_str(record.get("destination_folder")).lower()
+            ):
+                continue
+            records.append(record)
+            if limit is not None and limit > 0 and len(records) >= limit:
+                break
+    except OSError as e:
+        print(f"Error reading history file: {e}", file=sys.stderr)
         return 1
-    if not records:
+
+    if not any_records:
         print("No filing history found.")
         return 0
-
-    # Filter by status
-    status_filter = args.status
-    if status_filter:
-        clean_status = status_filter.strip().upper()
-        records = [
-            r for r in records if safe_str(r.get("status")).upper() == clean_status
-        ]
-
-    # Filter by search term
-    search_term = args.search
-    if search_term:
-        q = search_term.strip().lower()
-        records = [
-            r
-            for r in records
-            if q in safe_str(r.get("original_filename")).lower()
-            or q in safe_str(r.get("new_filename")).lower()
-            or q in safe_str(r.get("summary")).lower()
-            or q in safe_str(r.get("destination_folder")).lower()
-        ]
-
-    # Ordering: default newest-first unless --reverse is passed
-    reverse = args.reverse
-    if not reverse:
-        records = list(reversed(records))
-
-    # Apply limit
-    limit = args.limit if args.limit is not None else 20
-    if limit is not None and limit > 0:
-        records = records[:limit]
 
     if args.json:
         print(json.dumps(records, indent=2))

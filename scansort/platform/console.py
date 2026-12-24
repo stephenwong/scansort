@@ -55,7 +55,7 @@ def attach_parent_console() -> None:
             fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
             try:
                 setattr(sys, name, os.fdopen(fd, "w", encoding=encoding, buffering=1))
-            except OSError, ValueError:
+            except LookupError, OSError, ValueError:
                 os.close(fd)
                 continue
     except AttributeError, ImportError, LookupError, OSError, ValueError:

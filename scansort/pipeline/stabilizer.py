@@ -19,9 +19,6 @@ def is_file_locked(path: Path) -> bool:
     Returns:
         True if locked or inaccessible, False if available for exclusive read.
     """
-    if not path.exists() or path.is_dir():
-        return True
-
     try:
         with open(path, "rb") as f:
             if sys.platform == "win32":

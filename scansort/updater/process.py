@@ -257,7 +257,13 @@ def perform_self_update(
             )
             replace_install_dir(install_dir, staged_dir)
 
-        record_applied_update(app_dir / UPDATE_STATE_FILENAME, version)
+        try:
+            record_applied_update(app_dir / UPDATE_STATE_FILENAME, version)
+        except (UpdateError, OSError) as e:
+            logger.warning(
+                "Update installed successfully, but failed to record applied version: %s",
+                e,
+            )
         cleanup_stale_updates(install_dir)
         logger.info(
             "Update to version %s installed successfully. Relaunching application...",

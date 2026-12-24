@@ -440,3 +440,22 @@ def test_dry_run_no_toast(tmp_path: Path, minimal_pdf: Path):
     ) as mock_toast:
         pipeline._classify_scan(minimal_pdf, "bill.pdf", cfg)
     mock_toast.assert_not_called()
+
+
+def test_retrieve_memory_context_avoids_duplicate_count_calls(
+    tmp_path: Path, minimal_pdf: Path
+):
+    pipeline, cfg, *_ = _make_pipeline(tmp_path)
+    calls = 0
+    orig_count = MemoryStore.count
+
+    def _spy_count(self):
+        nonlocal calls
+        calls += 1
+        return orig_count(self)
+
+    with patch.object(MemoryStore, "count", _spy_count):
+        pipeline._retrieve_memory_context(
+            minimal_pdf, "bill.pdf", ["Utilities/Electricity"], cfg
+        )
+    assert calls == 1

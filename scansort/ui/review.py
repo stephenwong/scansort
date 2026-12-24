@@ -460,7 +460,7 @@ class ReviewDialog(tk.Toplevel):
                 docs_root=self.app_config.documents_root,
             )
             self._remove_current_item()
-        except OSError as e:
+        except (OSError, ValueError) as e:
             messagebox.showerror(
                 "Dismiss Error",
                 f"Could not dismiss document: {e}",

@@ -94,3 +94,32 @@ def test_log_classification_event_collapses_newlines(caplog):
         )
 
     assert "ok\n" not in caplog.text
+
+
+def test_log_classification_event_never_queries_keyring_vault(caplog, monkeypatch):
+    def _fail_vault():
+        raise AssertionError("logging must not query the OS keyring vault")
+
+    monkeypatch.setattr("scansort.platform.secrets.get_api_key", _fail_vault)
+
+    secret = "AIzaSyVaultAvoidanceKey1234567890abcd"
+    classification = DocumentClassification(
+        document_date="260901",
+        description="Doc",
+        target_folder="Utilities",
+        confidence=0.9,
+        folder_reasoning=f"reason mentioning {secret}",
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        log_classification_event(
+            file_name="scan.pdf",
+            model="gemini-3.5-flash-lite",
+            latency_seconds=0.5,
+            classification=classification,
+            routing_rationale=f"routed despite {secret}",
+            raw_response_text=f'{{"debug": "{secret}"}}',
+        )
+
+    assert secret not in caplog.text
+    assert "[REDACTED_GEMINI_KEY]" in caplog.text

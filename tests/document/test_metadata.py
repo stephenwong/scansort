@@ -106,7 +106,7 @@ def test_inplace_temp_file_cleanup_on_error(tmp_path: Path):
     _create_minimal_pdf(pdf_in)
 
     with (
-        patch("pypdf.PdfWriter.write", side_effect=OSError("Disk full")),
+        patch("pikepdf.Pdf.save", side_effect=OSError("Disk full")),
         pytest.raises(OSError),
     ):
         process_pdf_metadata_and_rotation(pdf_in)
@@ -181,7 +181,7 @@ def test_atomic_write_to_different_file_cleans_up_on_error(tmp_path: Path):
     pdf_out = tmp_path / "dest.pdf"
 
     with (
-        patch("pypdf.PdfWriter.write", side_effect=OSError("Disk write failure")),
+        patch("pikepdf.Pdf.save", side_effect=OSError("Disk write failure")),
         pytest.raises(OSError),
     ):
         process_pdf_metadata_and_rotation(pdf_in, output_path=pdf_out)
@@ -372,3 +372,39 @@ def test_existing_named_destinations_preserved(tmp_path: Path):
     reader = PdfReader(io.BytesIO(src.read_bytes()))
     root = reader.trailer["/Root"]
     assert "/Names" in root or "/Dests" in root
+
+
+def test_process_pdf_metadata_uses_pikepdf_not_pypdf(tmp_path: Path):
+    """Metadata & rotation runs through pikepdf without constructing pypdf.PdfWriter."""
+    from scansort.document.metadata import process_pdf_metadata_and_rotation
+
+    src = tmp_path / "doc.pdf"
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=72, height=72)
+    page.rotate(90)
+    with open(src, "wb") as f:
+        writer.write(f)
+
+    with (
+        patch(
+            "pypdf.PdfWriter",
+            side_effect=AssertionError("pypdf.PdfWriter should not be used"),
+        ),
+        patch(
+            "scansort.document.metadata.PdfWriter",
+            side_effect=AssertionError("PdfWriter should not be used"),
+            create=True,
+        ),
+    ):
+        out = process_pdf_metadata_and_rotation(
+            pdf_path=src,
+            orientation_angle=90,
+            title="Utility Bill",
+            subject="Electricity",
+            keywords=["energy", "home"],
+        )
+
+    assert out == src
+    reader = PdfReader(io.BytesIO(src.read_bytes()))
+    assert reader.pages[0].rotation == 180
+    assert reader.metadata.get("/Title") == "Utility Bill"

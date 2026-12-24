@@ -13,6 +13,7 @@ results and must never break filing.
 
 import hashlib
 import io
+import itertools
 import json
 import logging
 import math
@@ -20,7 +21,6 @@ import re
 import sqlite3
 import struct
 import uuid
-from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +54,7 @@ from scansort.core.constants import (
 )
 from scansort.core.fs import (
     interprocess_file_lock,
+    iter_lines_reversed,
     normalize_relative_folder,
     relative_folder_is_safe,
 )
@@ -212,14 +213,15 @@ def cosine_similarity(vec_a: bytes, vec_b: bytes) -> float:
     if not vec_a or len(vec_a) != len(vec_b) or len(vec_a) % 4:
         return 0.0
     # Lengths are equal non-zero multiples of 4 here, so unpack cannot fail.
-    values_a = struct.unpack(f"<{len(vec_a) // 4}f", bytes(vec_a))
-    values_b = struct.unpack(f"<{len(vec_b) // 4}f", bytes(vec_b))
-    dot = sum(a * b for a, b in zip(values_a, values_b, strict=True))
-    norm_a = math.sqrt(sum(a * a for a in values_a))
-    norm_b = math.sqrt(sum(b * b for b in values_b))
-    if norm_a == 0.0 or norm_b == 0.0:
+    fmt = f"<{len(vec_a) // 4}f"
+    values_a = struct.unpack(fmt, bytes(vec_a))
+    values_b = struct.unpack(fmt, bytes(vec_b))
+    norm_sq_a = math.sumprod(values_a, values_a)
+    norm_sq_b = math.sumprod(values_b, values_b)
+    if norm_sq_a == 0.0 or norm_sq_b == 0.0:
         return 0.0
-    return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
+    dot = math.sumprod(values_a, values_b)
+    return max(-1.0, min(1.0, dot / math.sqrt(norm_sq_a * norm_sq_b)))
 
 
 def memory_db_path_for(base_dir: Path | str) -> Path:
@@ -274,6 +276,51 @@ def _build_row(record: dict[str, Any]) -> tuple | None:
     )
 
 
+_CANDIDATE_CACHE: dict[
+    str, tuple[tuple, tuple[tuple[str, str, str, tuple[float, ...]], ...]]
+] = {}
+_SCHEMA_READY: set[tuple[str, int, int]] = set()
+
+
+def clear_memory_search_cache() -> None:
+    """Drop in-memory vector and schema caches (used on resets/tests)."""
+    _CANDIDATE_CACHE.clear()
+    _SCHEMA_READY.clear()
+
+
+def _db_stat_signature(db_path: Path) -> tuple | None:
+    """Return a stat signature covering both the main DB and its WAL file."""
+    try:
+        db_st = db_path.stat()
+    except OSError:
+        return None
+    wal_path = Path(str(db_path) + "-wal")
+    try:
+        wal_st = wal_path.stat()
+        wal_sig: tuple[int, int, int] | None = (
+            wal_st.st_ino,
+            wal_st.st_mtime_ns,
+            wal_st.st_size,
+        )
+    except OSError:
+        wal_sig = None
+    return ((db_st.st_ino, db_st.st_mtime_ns, db_st.st_size), wal_sig)
+
+
+def _unpack_normalized(blob: bytes) -> tuple[float, ...] | None:
+    """Unpack a little-endian float32 vector blob and L2-normalize it."""
+    if not blob or len(blob) % 4:
+        return None
+    vals = struct.unpack(f"<{len(blob) // 4}f", blob)
+    norm_sq = math.sumprod(vals, vals)
+    if norm_sq <= 0.0:
+        return None
+    if abs(norm_sq - 1.0) <= 1e-5:
+        return vals
+    inv_norm = 1.0 / math.sqrt(norm_sq)
+    return tuple(v * inv_norm for v in vals)
+
+
 class MemoryStore:
     """SQLite-backed vector store for filing-history examples.
 
@@ -285,16 +332,41 @@ class MemoryStore:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
 
+    def _invalidate_cache(self) -> None:
+        key = str(self.db_path)
+        _CANDIDATE_CACHE.pop(key, None)
+        for entry in list(_SCHEMA_READY):
+            if entry[0] == key:
+                _SCHEMA_READY.discard(entry)
+
     def _init_schema(
         self, conn: sqlite3.Connection, busy_timeout_ms: int = 5000
     ) -> None:
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
         conn.execute("PRAGMA synchronous=NORMAL;")
+        try:
+            st = self.db_path.stat()
+            schema_key = (str(self.db_path), st.st_dev, st.st_ino)
+        except OSError:
+            schema_key = None
+        if schema_key is not None and schema_key in _SCHEMA_READY:
+            return
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(_EXAMPLES_DDL)
         conn.execute(_METADATA_DDL)
+        if schema_key is None:
+            try:
+                st = self.db_path.stat()
+                schema_key = (str(self.db_path), st.st_dev, st.st_ino)
+            except OSError:
+                schema_key = None
+        if schema_key is not None:
+            if len(_SCHEMA_READY) >= 32:
+                _SCHEMA_READY.clear()
+            _SCHEMA_READY.add(schema_key)
 
     def _remove_db_files(self) -> bool:
+        self._invalidate_cache()
         targets = [Path(str(self.db_path) + suffix) for suffix in ("", "-wal", "-shm")]
         existed = any(target.exists() for target in targets)
         for target in targets:
@@ -336,6 +408,7 @@ class MemoryStore:
                     " timestamp, vector, dim) VALUES (?,?,?,?,?,?,?,?)",
                     row,
                 )
+            self._invalidate_cache()
             return True
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("RAG memory index failed: %s", e)
@@ -352,7 +425,10 @@ class MemoryStore:
                 conn,
             ):
                 cursor = conn.execute("DELETE FROM examples WHERE sha256 = ?", (sha,))
-                return cursor.rowcount > 0
+                removed = cursor.rowcount > 0
+            if removed:
+                self._invalidate_cache()
+            return removed
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("RAG memory remove failed: %s", e)
             return False
@@ -389,34 +465,62 @@ class MemoryStore:
         allowed: set[str] | None = None
         if taxonomy is not None:
             allowed = {normalize_relative_folder(item).lower() for item in taxonomy}
-        try:
-            query_vector = vectorize_text(query)
-            with closing(self._connect()) as conn:
-                rows = conn.execute(
-                    "SELECT sha256, folder, summary, vector FROM examples"
-                    " ORDER BY rowid DESC LIMIT ?",
-                    (MEMORY_SEARCH_CANDIDATE_LIMIT,),
-                ).fetchall()
-        except (sqlite3.Error, OSError, ValueError) as e:
-            logger.warning("RAG memory search failed: %s", e)
+        query_blob = vectorize_text(query)
+        q_vec = _unpack_normalized(query_blob)
+        if q_vec is None:
             return []
+
+        cache_key = str(self.db_path)
+        sig = _db_stat_signature(self.db_path)
+        cached_entry = _CANDIDATE_CACHE.get(cache_key) if sig is not None else None
+        if cached_entry is not None and cached_entry[0] == sig:
+            candidates = cached_entry[1]
+        else:
+            try:
+                with closing(self._connect()) as conn:
+                    rows = conn.execute(
+                        "SELECT sha256, folder, summary, vector FROM examples"
+                        " ORDER BY rowid DESC LIMIT ?",
+                        (MEMORY_SEARCH_CANDIDATE_LIMIT,),
+                    ).fetchall()
+            except (sqlite3.Error, OSError, ValueError) as e:
+                logger.warning("RAG memory search failed: %s", e)
+                return []
+            packed: list[tuple[str, str, str, tuple[float, ...]]] = []
+            for sha, folder, summary, blob in rows:
+                vec = _unpack_normalized(bytes(blob or b""))
+                if vec is None:
+                    continue
+                packed.append(
+                    (str(sha or ""), str(folder or ""), str(summary or ""), vec)
+                )
+            candidates = tuple(packed)
+            new_sig = _db_stat_signature(self.db_path)
+            if new_sig is not None:
+                if len(_CANDIDATE_CACHE) >= 8:
+                    _CANDIDATE_CACHE.clear()
+                _CANDIDATE_CACHE[cache_key] = (new_sig, candidates)
+
+        q_len = len(q_vec)
+        sumprod = math.sumprod
         scored: list[MemoryExample] = []
-        for sha, folder, summary, blob in rows:
-            folder_str = str(folder or "")
+        for sha, folder_str, summary, vec in candidates:
             if allowed is not None and (
                 not relative_folder_is_safe(folder_str)
                 or normalize_relative_folder(folder_str).lower() not in allowed
             ):
                 continue
-            similarity = cosine_similarity(query_vector, bytes(blob or b""))
+            if len(vec) != q_len:
+                continue
+            similarity = max(-1.0, min(1.0, sumprod(q_vec, vec)))
             if similarity < min_similarity:
                 continue
             scored.append(
                 MemoryExample(
                     folder=folder_str,
-                    summary=str(summary or ""),
+                    summary=summary,
                     similarity=similarity,
-                    sha256=str(sha or ""),
+                    sha256=sha,
                 )
             )
         scored.sort(key=lambda example: example.similarity, reverse=True)
@@ -481,7 +585,10 @@ class MemoryStore:
                     f"DELETE FROM examples WHERE folder IN ({placeholders})",
                     targets,
                 )
-                return int(cursor.rowcount or 0)
+                removed = int(cursor.rowcount or 0)
+            if removed:
+                self._invalidate_cache()
+            return removed
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("RAG memory forget failed: %s", e)
             return 0
@@ -525,9 +632,11 @@ class MemoryStore:
         if limit <= 0:
             return 0
         try:
-            with open(jsonl_path, encoding="utf-8") as f:
-                # Bounded tail: a huge history must not be materialized in memory.
-                lines = deque(f, maxlen=limit)
+            # Bounded EOF tail: avoids reading megabytes of earlier history.
+            recent_lines = list(
+                itertools.islice(iter_lines_reversed(Path(jsonl_path)), limit)
+            )
+            lines = list(reversed(recent_lines))
         except (OSError, UnicodeError) as e:
             logger.warning("RAG memory backfill read failed: %s", e)
             return 0
@@ -566,24 +675,28 @@ class MemoryStore:
                     "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
                     (_BACKFILL_META_KEY, str(size)),
                 )
+            self._invalidate_cache()
             return len(rows)
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("RAG memory backfill write failed: %s", e)
             return 0
 
 
-def _extract_pdf_text(pdf_path: Path, max_chars: int) -> str:
+def _extract_pdf_text(
+    pdf_path: Path, max_chars: int, *, reader: PdfReader | None = None
+) -> str:
     """Return whitespace-collapsed text from *pdf_path* ("" when unavailable)."""
-    try:
-        data = Path(pdf_path).read_bytes()
-    except OSError:
+    if max_chars <= 0:
         return ""
     try:
-        reader = PdfReader(io.BytesIO(data))
-        parts = []
+        if reader is None:
+            data = Path(pdf_path).read_bytes()
+            reader = PdfReader(io.BytesIO(data))
+        parts: list[str] = []
+        collected = 0
         for page in reader.pages:
             try:
-                parts.append(page.extract_text() or "")
+                page_text = " ".join((page.extract_text() or "").split())
             except (
                 PyPdfError,
                 PyPdfDeprecationError,
@@ -592,7 +705,12 @@ def _extract_pdf_text(pdf_path: Path, max_chars: int) -> str:
                 TypeError,
                 KeyError,
             ):
-                parts.append("")
+                page_text = ""
+            if page_text:
+                parts.append(page_text)
+                collected += len(page_text) + 1
+                if collected >= max_chars:
+                    break
     except (
         PyPdfError,
         PyPdfDeprecationError,
@@ -602,7 +720,7 @@ def _extract_pdf_text(pdf_path: Path, max_chars: int) -> str:
         KeyError,
     ):
         return ""
-    return " ".join(" ".join(parts).split())[:max_chars]
+    return " ".join(parts)[:max_chars]
 
 
 def _ocr_skim_text(pdf_path: Path, language: str, max_chars: int) -> str:
@@ -624,6 +742,7 @@ def build_retrieval_query(
     ocr_language: str = DEFAULT_OCR_LANGUAGE,
     allow_ocr_skim: bool = True,
     max_chars: int = MEMORY_QUERY_MAX_CHARS,
+    reader: PdfReader | None = None,
 ) -> str:
     """Build the retrieval query for a staged PDF.
 
@@ -636,7 +755,7 @@ def build_retrieval_query(
     if original_filename:
         name_part = Path(original_filename).stem.strip()
     target = Path(pdf_path)
-    text = _extract_pdf_text(target, max_chars)
+    text = _extract_pdf_text(target, max_chars, reader=reader)
     if len(text) < MEMORY_MIN_QUERY_CHARS and allow_ocr_skim and has_ocr_support():
         skimmed = _ocr_skim_text(target, ocr_language, max_chars)
         if len(skimmed) > len(text):
@@ -685,39 +804,40 @@ def compute_folder_thresholds(
     counts: dict[str, int] = {}
     try:
         with open(jsonl_path, encoding="utf-8") as f:
-            lines = f.readlines()
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if STATUS_UNDONE not in stripped and STATUS_REVIEWED not in stripped:
+                    continue
+                try:
+                    record = json.loads(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                status = str(record.get("status") or "")
+                folder = ""
+                if status == STATUS_UNDONE:
+                    folder = str(record.get("destination_folder") or "")
+                elif status == STATUS_REVIEWED:
+                    suggested = str(record.get("suggested_folder") or "")
+                    destination = str(record.get("destination_folder") or "")
+                    if not suggested or not destination:
+                        continue
+                    if normalize_relative_folder(suggested).lower() == (
+                        normalize_relative_folder(destination).lower()
+                    ):
+                        continue
+                    folder = suggested
+                else:
+                    continue
+                key = normalize_relative_folder(folder)
+                if not key:
+                    continue
+                counts[key] = counts.get(key, 0) + 1
     except OSError, UnicodeError:
         return {}
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            record = json.loads(stripped)
-        except ValueError:
-            continue
-        if not isinstance(record, dict):
-            continue
-        status = str(record.get("status") or "")
-        folder = ""
-        if status == STATUS_UNDONE:
-            folder = str(record.get("destination_folder") or "")
-        elif status == STATUS_REVIEWED:
-            suggested = str(record.get("suggested_folder") or "")
-            destination = str(record.get("destination_folder") or "")
-            if not suggested or not destination:
-                continue
-            if normalize_relative_folder(suggested).lower() == (
-                normalize_relative_folder(destination).lower()
-            ):
-                continue
-            folder = suggested
-        else:
-            continue
-        key = normalize_relative_folder(folder)
-        if not key:
-            continue
-        counts[key] = counts.get(key, 0) + 1
     return {name: min(cap, base + step * total) for name, total in counts.items()}
 
 

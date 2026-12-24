@@ -60,9 +60,9 @@ scansort/
 │   ├── document/               # Document conversion, normalization, and PDF manipulation
 │   │   ├── __init__.py         # Package interface re-exports
 │   │   ├── converter.py        # Lossless JPEG/PNG/TIFF to PDF stream wrapping (img2pdf / Pillow)
-│   │   ├── metadata.py         # XMP metadata embedding & pypdf auto-rotation
+│   │   ├── metadata.py         # XMP metadata embedding & pikepdf auto-rotation
 │   │   ├── ocr.py              # Tesseract + pypdf invisible text-layer engine & bundled-binary resolver
-│   │   └── preview.py          # PDF 4-page / 10 MiB preview cap & conservative local blank-page detector
+│   │   └── preview.py          # PDF 4-page / 10 MiB preview cap (pikepdf) & conservative local blank-page detector
 │   ├── logging/                # Modular diagnostics, auditing, and cost accounting
 │   │   ├── __init__.py         # Package interface re-exports
 │   │   ├── audit.py            # Dual crash-safe JSONL and CSV logging engine
@@ -159,12 +159,12 @@ When modifying or extending ScanSort, you **MUST** uphold the following rules:
 - `undo_last_move` may raise `OSError` on a failed physical restore (the CLI reports it); records lacking `original_path` or whose recorded destination is a directory are skipped.
 
 ### E. Orientation & Windows Search Indexing
-- If Gemini returns non-zero `orientation_correction` (90°, 180°, 270°), rotate pages using `pypdf` (assign `page.rotation` so `/Rotate` stays canonical mod 360).
-- When a PDF already carries an XMP packet, merge the new `Title`/`Subject`/`Keywords` into that packet (preserving unrelated XMP nodes) instead of returning the stale pre-existing bytes; malformed pre-existing XMP must degrade to a fresh packet rather than aborting processing.
+- If Gemini returns non-zero `orientation_correction` (90°, 180°, 270°), rotate pages using `pikepdf` (`page.rotate(angle, relative=True)` so `/Rotate` stays canonical mod 360).
+- When a PDF already carries an XMP packet, merge the new `Title`/`Subject`/`Keywords` into that packet (preserving unrelated XMP nodes, with `update_docinfo=False`) instead of returning the stale pre-existing bytes; malformed pre-existing XMP must degrade to a fresh packet rather than aborting processing.
 - Embed DocInfo and XMP metadata (`Title`, `Subject`, `Keywords`, `Author`) into every output PDF to enable native Windows Start Menu search indexing: generate an XMP packet on every output and preserve any pre-existing `/Metadata` stream.
 
 ### F. In-Place PDF Modification on Windows
-- Always buffer PDF bytes into `io.BytesIO` before parsing with `pypdf` when replacing files in-place. On Windows, active file handles cause `PermissionError: [WinError 32]` during atomic replacement (`tmp_path.replace(target_path)`).
+- Always buffer PDF bytes into `io.BytesIO` before parsing with `pikepdf`/`pypdf` when replacing files in-place. On Windows, active file handles cause `PermissionError: [WinError 32]` during atomic replacement (`tmp_path.replace(target_path)`).
 - Always clean up temporary files in `try...finally` blocks.
 
 ### G. Path Traversal & Destination Defenses
@@ -283,7 +283,7 @@ When modifying or extending ScanSort, you **MUST** uphold the following rules:
   - The system tray menu exposes both "File Document(s)..." (direct file dialog picker) and "Drop Zone..." for rapid ad-hoc digital document filing.
 
 ### U. Searchable OCR Text Layers & Archive Backfill
-- **Engine (`scansort.document.ocr`):** OCR uses Tesseract via `pytesseract` + `pypdf`; there is **no** `ocrmypdf` dependency. Each page's largest decodable embedded image is OCR'd with `pytesseract.image_to_data`, and an invisible text layer (render mode `3 Tr`) is appended to the page content stream with a `Helvetica` Type1 font resource (`/ScanSortOcr`). When extending `/Contents`, dereference only to detect an `ArrayObject`; a lone existing indirect stream must be appended **by reference**, never as a dereferenced stream (a direct stream in the array serializes inline and fails to re-parse: `DecodedStreamObject` has no `indirect_reference`). `pytesseract` is mocked in tests — never invoke the real binary in the suite.
+- **Engine (`scansort.document.ocr`):** OCR uses Tesseract via `pytesseract` + `pypdf`; there is **no** `ocrmypdf` dependency. Each page's largest decodable embedded image is OCR'd with `pytesseract.image_to_data`, and a Flate-compressed invisible text layer (render mode `3 Tr`, deduplicated `Tf` font operators) is appended to the page content stream with a `Helvetica` Type1 font resource (`/ScanSortOcr`). When extending `/Contents`, dereference only to detect an `ArrayObject`; a lone existing indirect stream must be appended **by reference**, never as a dereferenced stream (a direct stream in the array serializes inline and fails to re-parse: `DecodedStreamObject` has no `indirect_reference`). `pytesseract` is mocked in tests — never invoke the real binary in the suite.
 - **Bundled binary resolution:** `resolve_tesseract_cmd()` prefers `<exe_dir>/tesseract/tesseract(.exe)` in a frozen build, then falls back to `shutil.which("tesseract")`. The release workflow installs Tesseract via Chocolatey (`TESSERACT_DIR` env) and `scansort.spec` bundles `tesseract.exe`, its DLLs, and `eng`/`osd` traineddata under `tesseract/` (UPX-excluded); `has_ocr_support()` gates all OCR calls.
 - **Metadata preservation (invariants E/F):** `PdfWriter.append` does **not** carry DocInfo or XMP — `ocr_pdf_inplace` must explicitly re-attach `reader.metadata` and `reader.xmp_metadata` after cloning. PDFs must be read into `io.BytesIO` before parsing and written via `atomic_write`. `needs_ocr` is **per-page** (`any` page below `MIN_OCR_CHARS_PER_PAGE`), so a mixed native+scanned PDF is never skipped; an already-searchable PDF is returned **byte-stable** with no rewrite, and pages are skipped individually. A text-less page with no extractable image (e.g. a genuinely blank page) is logged and skipped rather than aborting the document; only when no page receives a text layer is the file left byte-stable with `confidence=None`.
 - **Forward path ordering:** in `ScanSortPipeline.process_file`, when `ocr_enabled` and Tesseract is available, OCR runs on the isolated staging PDF **before** Gemini classification and `process_pdf_metadata_and_rotation()` (metadata must run last or OCR output clobbers the XMP packet). An `OcrError` routes the original to `_Review_Needed/` with a `FAILED` record (invariant I). When `ocr_enabled` is set but Tesseract is missing, log a warning and file anyway. Successful runs record `ocr_engine` and `ocr_confidence` in the audit entry.

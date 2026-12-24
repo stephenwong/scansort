@@ -933,3 +933,70 @@ def test_memory_summary_missing_everything_is_zeroed(tmp_path: Path):
         "db_path": str(db_path),
     }
     assert not db_path.exists()
+
+
+def test_extract_pdf_text_stops_early_once_max_chars_reached(
+    tmp_path: Path, monkeypatch
+):
+    from scansort.classification.memory import _extract_pdf_text
+
+    pdf = tmp_path / "long.pdf"
+    pdf.write_bytes(b"%PDF-1.4 dummy")
+
+    class _FirstPage:
+        def extract_text(self) -> str:
+            return "word " * 600  # 3000 chars > max_chars=2000
+
+    class _ForbiddenPage:
+        def extract_text(self) -> str:
+            raise AssertionError(
+                "trailing page should not be extracted after max_chars"
+            )
+
+    class _FakeReader:
+        pages = [_FirstPage(), _ForbiddenPage(), _ForbiddenPage()]
+
+    monkeypatch.setattr(
+        "scansort.classification.memory.PdfReader", lambda *_a: _FakeReader()
+    )
+    excerpt = _extract_pdf_text(pdf, max_chars=2000)
+    assert len(excerpt) == 2000
+
+
+def test_search_reuses_cached_vectors_and_invalidates_across_instances(
+    tmp_path: Path, monkeypatch
+):
+    import sqlite3
+
+    db_path = tmp_path / "memory.sqlite3"
+    store1 = MemoryStore(db_path)
+    store1.index_record(
+        _success_record(
+            sha="a" * 64,
+            folder="Utilities/Electricity",
+            summary="Origin Energy electricity invoice",
+        )
+    )
+
+    first = store1.search("Origin Energy electricity", min_similarity=0.1)
+    assert len(first) == 1
+
+    def _fail_connect(*_a, **_kw):
+        raise AssertionError("warm search cache should avoid reopening SQLite")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sqlite3, "connect", _fail_connect)
+        second = store1.search("Origin Energy electricity", min_similarity=0.1)
+    assert len(second) == 1
+
+    store2 = MemoryStore(db_path)
+    store2.index_record(
+        _success_record(
+            sha="b" * 64,
+            folder="Medical/Dental",
+            summary="Bupa dental checkup receipt",
+        )
+    )
+
+    third = store1.search("Bupa dental checkup", min_similarity=0.1)
+    assert third and third[0].folder == "Medical/Dental"

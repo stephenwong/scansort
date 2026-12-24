@@ -12,7 +12,7 @@ from typing import Any
 from scansort.core.config import get_default_app_dir
 from scansort.core.constants import HISTORY_CSV_NAME, HISTORY_JSONL_NAME
 from scansort.core.fs import atomic_write, interprocess_file_lock
-from scansort.core.timeutil import sydney_now
+from scansort.core.timeutil import SYDNEY_TZ
 
 logger = logging.getLogger(__name__)
 
@@ -57,22 +57,44 @@ class AuditLogger:
         self.csv_path = csv_path or (app_dir / HISTORY_CSV_NAME)
         self.mirror_csv_path = mirror_csv_path
         self._migration_attempted: set[Path] = set()
+        self._bootstrapped_csvs: set[Path] = set()
+
+    def _ensure_csv_headers_unlocked(self, path: Path) -> None:
+        if path in self._bootstrapped_csvs:
+            try:
+                if os.stat(path).st_size > 0:
+                    return
+            except OSError:
+                pass
+            self._bootstrapped_csvs.discard(path)
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Append-only open never truncates a file another process
+        # populated; the added row is only written for an empty file.
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            if os.fstat(f.fileno()).st_size == 0:
+                csv.writer(f).writerow(CSV_HEADERS)
+                f.flush()
+                self._bootstrapped_csvs.add(path)
+                return
+        self._migrate_csv_header(path)
+        self._bootstrapped_csvs.add(path)
 
     def _ensure_csv_headers(self, path: Path) -> None:
+        if path in self._bootstrapped_csvs:
+            try:
+                if os.stat(path).st_size > 0:
+                    return
+            except OSError:
+                pass
+            self._bootstrapped_csvs.discard(path)
+
         # Serialize header initialization across processes: without a lock two
         # writers can both observe a zero-byte file and emit duplicate headers.
         lock_path = path.parent / (path.name + ".lock")
         try:
             with interprocess_file_lock(lock_path):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                # Append-only open never truncates a file another process
-                # populated; the added row is only written for an empty file.
-                with open(path, "a", newline="", encoding="utf-8") as f:
-                    if os.fstat(f.fileno()).st_size == 0:
-                        csv.writer(f).writerow(CSV_HEADERS)
-                        f.flush()
-                        return
-                self._migrate_csv_header(path)
+                self._ensure_csv_headers_unlocked(path)
         except OSError as e:
             logger.error("Failed to initialize CSV header at %s: %s", path, e)
 
@@ -123,7 +145,9 @@ class AuditLogger:
         record = dict(entry)
         now_utc = datetime.now(UTC)
         record.setdefault("timestamp", now_utc.isoformat())
-        record.setdefault("local_time", sydney_now().strftime("%Y-%m-%d %H:%M:%S"))
+        record.setdefault(
+            "local_time", now_utc.astimezone(SYDNEY_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        )
 
         # Write to JSONL
         try:
@@ -141,10 +165,12 @@ class AuditLogger:
 
         for target_csv in [self.csv_path, self.mirror_csv_path]:
             if target_csv:
+                lock_path = target_csv.parent / (target_csv.name + ".lock")
                 try:
-                    self._ensure_csv_headers(target_csv)
-                    with open(target_csv, "a", newline="", encoding="utf-8") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(csv_row)
+                    with interprocess_file_lock(lock_path):
+                        self._ensure_csv_headers_unlocked(target_csv)
+                        with open(target_csv, "a", newline="", encoding="utf-8") as f:
+                            writer = csv.writer(f)
+                            writer.writerow(csv_row)
                 except (OSError, UnicodeError) as e:
                     logger.error("Failed to append to %s: %s", target_csv, e)

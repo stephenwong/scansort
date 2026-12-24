@@ -19,12 +19,15 @@ from scansort.core.config import AppConfig, get_default_app_dir
 from scansort.core.constants import HISTORY_CSV_NAME, SUPPORTED_EXTENSIONS
 from scansort.core.fs import open_in_file_manager
 from scansort.pipeline.review import get_review_queue
-from scansort.pipeline.undo import run_undo
 from scansort.platform.toasts import show_toast
 from scansort.ui.icon import get_tray_icon
-from scansort.ui.review import open_review_dialog
-from scansort.ui.settings import open_settings_dialog
-from scansort.updater.feed import check_for_updates
+
+# Lazily loaded on dialog/action invocation to keep idle tray RAM low;
+# module-level bindings remain patchable in tests.
+open_review_dialog: Any = None
+open_settings_dialog: Any = None
+check_for_updates: Any = None
+run_undo: Any = None
 
 logger = logging.getLogger(__name__)
 
@@ -99,11 +102,14 @@ class SystemTrayApp:
 
     def _build_taxonomy_submenus(self) -> pystray.Menu:
         """Dynamically build nested submenus reflecting destination folder taxonomy."""
-        folders = scan_documents_folders(
-            docs_root=self.config.documents_root,
-            max_depth=self.config.max_folder_depth,
-            fallback_folder=self.config.fallback_folder,
-        )
+        folders = getattr(self, "_cached_folders", None)
+        if folders is None:
+            folders = scan_documents_folders(
+                docs_root=self.config.documents_root,
+                max_depth=self.config.max_folder_depth,
+                fallback_folder=self.config.fallback_folder,
+            )
+            self._cached_folders = folders
         if not folders:
             return pystray.Menu(
                 pystray.MenuItem(
@@ -249,8 +255,15 @@ class SystemTrayApp:
         """Reverse the most recent filing move and notify the user."""
 
         def _task():
-            result = run_undo(self.config)
-            show_toast("ScanSort Undo", result.message)
+            try:
+                fn = run_undo
+                if fn is None:
+                    from scansort.pipeline.undo import run_undo as fn
+                result = fn(self.config)
+                show_toast("ScanSort Undo", result.message)
+            except Exception as e:
+                logger.exception("Undo failed: %s", e)
+                show_toast("ScanSort Undo", f"Undo failed: {e}")
 
         return self._offload(_task, async_task)
 
@@ -262,6 +275,7 @@ class SystemTrayApp:
                 folders = self.pipeline.folder_mapper.refresh()
             else:
                 folders = run_rescan(self.config)
+            self._cached_folders = folders
             self._refresh_menu()
             show_toast(
                 "ScanSort Taxonomy",
@@ -275,7 +289,10 @@ class SystemTrayApp:
 
         def _task():
             try:
-                dialog = open_settings_dialog(
+                fn = open_settings_dialog
+                if fn is None:
+                    from scansort.ui.settings import open_settings_dialog as fn
+                dialog = fn(
                     config=self.config,
                     on_applied=self.on_settings_applied,
                     doctor=True,
@@ -331,7 +348,10 @@ class SystemTrayApp:
 
         def _task():
             try:
-                dialog = open_settings_dialog(
+                fn = open_settings_dialog
+                if fn is None:
+                    from scansort.ui.settings import open_settings_dialog as fn
+                dialog = fn(
                     config=self.config,
                     on_applied=self.on_settings_applied,
                 )
@@ -350,7 +370,10 @@ class SystemTrayApp:
                 self._refresh_menu()
 
             try:
-                dialog = open_review_dialog(
+                fn = open_review_dialog
+                if fn is None:
+                    from scansort.ui.review import open_review_dialog as fn
+                dialog = fn(
                     config=self.config,
                     on_filed=_on_filed,
                 )
@@ -436,7 +459,10 @@ class SystemTrayApp:
         """Check for updates on GitHub Releases."""
 
         def _task():
-            rel, err = check_for_updates(get_default_app_dir())
+            fn = check_for_updates
+            if fn is None:
+                from scansort.updater.feed import check_for_updates as fn
+            rel, err = fn(get_default_app_dir())
             if err:
                 show_toast("ScanSort Update", f"Update check failed: {err}")
             elif rel:
@@ -465,6 +491,7 @@ class SystemTrayApp:
                 self.pipeline.config = new_cfg
                 if hasattr(self.pipeline, "update_config"):
                     self.pipeline.update_config(new_cfg)
+        self._cached_folders = None
         self._refresh_menu()
 
     def exit_app(self) -> None:

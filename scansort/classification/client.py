@@ -112,6 +112,10 @@ class GeminiClassifier:
         self.model = model
         self._client: genai.Client | None = None
         self._cached_key: str | None = api_key
+        self._static_prompt_cache: (
+            tuple[tuple[tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]], str]
+            | None
+        ) = None
 
     def _get_client(self) -> genai.Client:
         active_key = self.api_key or get_api_key()
@@ -200,7 +204,7 @@ class GeminiClassifier:
         target = str(data.get("target_folder", "") or "").strip()
         try:
             conf = float(data.get("confidence", 0.0) or 0.0)
-            conf = conf if math.isfinite(conf) else 0.0
+            conf = max(0.0, min(1.0, conf)) if math.isfinite(conf) else 0.0
         except TypeError, ValueError:
             # Malformed confidence must route to _Review_Needed, not abort or
             # bypass the threshold (NaN/Infinity comparisons are unreliable).
@@ -322,7 +326,18 @@ class GeminiClassifier:
         client = self._get_client()
         # Keep system_instruction strictly static across scans for implicit prefix caching;
         # per-scan RAG memory examples and calibrated thresholds travel in contents.
-        system_instruction = self._build_system_instruction(taxonomy, hints)
+        prompt_key = (
+            tuple(taxonomy),
+            tuple(sorted((k, tuple(v)) for k, v in (hints or {}).items())),
+        )
+        if (
+            self._static_prompt_cache is not None
+            and self._static_prompt_cache[0] == prompt_key
+        ):
+            system_instruction = self._static_prompt_cache[1]
+        else:
+            system_instruction = self._build_system_instruction(taxonomy, hints)
+            self._static_prompt_cache = (prompt_key, system_instruction)
         dynamic_context = self._build_dynamic_context(examples, folder_thresholds)
         start_time = time.monotonic()
 
@@ -385,6 +400,7 @@ class GeminiClassifier:
                 cached_tokens=cached_tokens,
                 thoughts_tokens=thoughts_tokens,
                 raw_response_text=response.text,
+                api_key=self._cached_key or self.api_key,
             )
 
             return classification
