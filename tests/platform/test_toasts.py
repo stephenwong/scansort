@@ -1,8 +1,10 @@
-import os
+import ntpath
 import sys
-from collections import namedtuple
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import MagicMock, patch
+from xml.etree import ElementTree
+
+import pytest
 
 from scansort import __version__
 from scansort.platform import toasts
@@ -50,11 +52,6 @@ def _install_fake_winrt(
         return toast
 
     fake_notif_mod.ToastNotification.side_effect = _make_toast
-
-    class _FakeToastActivatedEventArgs:
-        pass
-
-    fake_notif_mod.ToastActivatedEventArgs = _FakeToastActivatedEventArgs
 
     fake_winrt = MagicMock()
     fake_winrt.windows.data.xml.dom = fake_dom
@@ -139,122 +136,53 @@ def test_show_toast_reuses_cached_backend(monkeypatch):
         toasts._backend = None
 
 
-def test_open_path_windows_os_startfile(tmp_path: Path, monkeypatch):
-    target = tmp_path / "folder"
-    target.mkdir()
-    mock_startfile = MagicMock()
-    monkeypatch.setattr(os, "startfile", mock_startfile, raising=False)
-    monkeypatch.setattr("sys.platform", "win32")
-
-    assert toasts.open_path(target) is True
-    mock_startfile.assert_called_once_with(str(target.resolve()))
-
-
-def test_open_path_windows_creates_missing_file_in_existing_parent(
+def test_show_toast_lets_windows_open_the_folder_and_the_log(
     tmp_path: Path, monkeypatch
 ):
-    log_file = tmp_path / "scansort.log"
-    mock_startfile = MagicMock()
-    monkeypatch.setattr(os, "startfile", mock_startfile, raising=False)
-    monkeypatch.setattr("sys.platform", "win32")
-
-    assert not log_file.exists()
-    assert toasts.open_path(log_file, create_file=True) is True
-    assert log_file.exists()
-    mock_startfile.assert_called_once_with(str(log_file.resolve()))
-
-
-def test_open_path_nonexistent_parent_returns_false(tmp_path: Path, monkeypatch):
-    target = tmp_path / "nonexistent_dir" / "file.log"
-    mock_startfile = MagicMock()
-    monkeypatch.setattr(os, "startfile", mock_startfile, raising=False)
-    monkeypatch.setattr("sys.platform", "win32")
-
-    assert toasts.open_path(target) is False
-    mock_startfile.assert_not_called()
-
-
-def test_open_path_windows_subprocess_fallback(tmp_path: Path, monkeypatch):
-    target = tmp_path / "folder"
-    target.mkdir()
-    if hasattr(os, "startfile"):
-        monkeypatch.delattr(os, "startfile")
-    monkeypatch.setattr("sys.platform", "win32")
-
-    with patch("subprocess.Popen") as mock_popen:
-        assert toasts.open_path(target) is True
-        mock_popen.assert_called_once_with(["explorer.exe", str(target.resolve())])
-
-
-def test_open_path_macos_and_linux(tmp_path: Path, monkeypatch):
-    target = tmp_path / "folder"
-    target.mkdir()
-    if hasattr(os, "startfile"):
-        monkeypatch.delattr(os, "startfile")
-
-    monkeypatch.setattr("sys.platform", "darwin")
-    with patch("subprocess.Popen") as mock_popen:
-        assert toasts.open_path(target) is True
-        mock_popen.assert_called_once_with(["open", str(target.resolve())])
-
-    monkeypatch.setattr("sys.platform", "linux")
-    with patch("subprocess.Popen") as mock_popen:
-        assert toasts.open_path(target) is True
-        mock_popen.assert_called_once_with(["xdg-open", str(target.resolve())])
-
-
-def test_open_path_swallows_launcher_exception(tmp_path: Path, monkeypatch):
-    target = tmp_path / "folder"
-    target.mkdir()
-    mock_startfile = MagicMock(side_effect=OSError("Access denied"))
-    monkeypatch.setattr(os, "startfile", mock_startfile, raising=False)
-    monkeypatch.setattr("sys.platform", "win32")
-
-    assert toasts.open_path(target) is False
-
-
-def test_show_toast_interactive_activation(tmp_path: Path, monkeypatch):
-    folder = tmp_path / "FiledFolder"
-    folder.mkdir()
+    """A click must work after the pop-up is gone and the process has ended."""
+    folder = tmp_path / "R&D 50%"
     log_path = tmp_path / "scansort.log"
+    base = toasts._file_uri(tmp_path)
 
-    for _, fake_notif_mod, _, created_toasts in _install_fake_winrt(monkeypatch):
-        with patch("scansort.platform.toasts.open_path") as mock_open:
-            assert (
-                toasts.show_toast(
-                    "ScanSort",
-                    "Filing failed",
-                    folder_path=folder,
-                    log_path=log_path,
-                )
-                is True
-            )
+    for _, _, _, created_toasts in _install_fake_winrt(monkeypatch):
+        assert toasts.show_toast("t", "b", folder_path=folder, log_path=log_path)
+        toast = created_toasts[0]
+        root = ElementTree.fromstring(toast.xml_doc.loaded_xml)
+        assert root.get("activationType") == "protocol"
+        assert root.get("launch") == f"{base}/R%26D%2050%25"
+        action = root.find("actions/action")
+        assert action is not None
+        assert action.get("content") == "View Logs"
+        assert action.get("activationType") == "protocol"
+        assert action.get("arguments") == f"{base}/scansort.log"
+        assert toast.activated_handlers == []
 
-            toast = created_toasts[0]
-            assert (
-                '<action content="View Logs" arguments="view_log" activationType="foreground"/>'
-                in toast.xml_doc.loaded_xml
-            )
-            assert len(toast.activated_handlers) == 1
-            handler = toast.activated_handlers[0]
 
-            # Simulate PyWinRT Object.as_(ToastActivatedEventArgs) casting
-            Args = namedtuple("Args", ["arguments"])
+def test_show_toast_without_a_target_opens_nothing(monkeypatch):
+    on_click = MagicMock()
+    for _, _, _, created_toasts in _install_fake_winrt(monkeypatch):
+        assert toasts.show_toast("t", "b", on_click=on_click)
+        toast = created_toasts[0]
+        root = ElementTree.fromstring(toast.xml_doc.loaded_xml)
+        assert root.get("launch") is None
+        assert root.find("actions") is None
+        toast.activated_handlers[0](toast, None)
+        on_click.assert_called_once_with()
 
-            class _WinrtEventObj:
-                def __init__(self, arguments: str, args_cls=Args):
-                    self._args = args_cls(arguments=arguments)
 
-                def as_(self, target_cls, expected=fake_notif_mod):
-                    assert target_cls is expected.ToastActivatedEventArgs
-                    return self._args
-
-            handler(toast, _WinrtEventObj("view_log"))
-            mock_open.assert_called_with(log_path, create_file=True)
-
-            mock_open.reset_mock()
-            handler(toast, Args(arguments=""))
-            mock_open.assert_called_with(folder)
+@pytest.mark.parametrize(
+    ("path", "uri"),
+    [
+        (r"C:\Docs\Bills #1", "file:///C:/Docs/Bills%20%231"),
+        (r"C:\Docs\Verträge", "file:///C:/Docs/Verträge"),
+        (r"\\nas\scans\2026", "file://nas/scans/2026"),
+    ],
+)
+def test_file_uri_of_windows_paths(monkeypatch, path, uri):
+    """Explorer opens these forms, but not a percent-encoded umlaut."""
+    monkeypatch.setattr(toasts, "Path", PureWindowsPath)
+    monkeypatch.setattr(toasts.os.path, "abspath", ntpath.abspath)
+    assert toasts._file_uri(path) == uri
 
 
 def test_show_toast_retains_recent_toasts_in_memory(monkeypatch):
@@ -376,10 +304,3 @@ def test_get_backend_constructed_once_under_concurrency(monkeypatch):
     for t in threads:
         t.join()
     assert len(built) == 1
-
-
-def test_open_path_does_not_create_dotted_directory(tmp_path: Path, monkeypatch):
-    target = tmp_path / "Thesis.2024"
-    monkeypatch.setattr("sys.platform", "linux")
-    assert toasts.open_path(target) is False
-    assert not target.exists()

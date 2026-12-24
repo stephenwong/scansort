@@ -2,7 +2,10 @@
 
 import io
 import logging
+import os
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from pypdf import PdfWriter
@@ -35,6 +38,73 @@ def _isolate_root_logging(monkeypatch):
             root.removeHandler(handler)
             handler.close()
     root.setLevel(initial_level)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_user_state(monkeypatch, tmp_path_factory):
+    """Keep every test away from the developer's files, vault, and registry."""
+    # The Tk tests still need the credentials of the developer's X display.
+    xauthority = Path.home() / ".Xauthority"
+    if "XAUTHORITY" not in os.environ and xauthority.exists():
+        monkeypatch.setenv("XAUTHORITY", str(xauthority))
+    home = str(tmp_path_factory.mktemp("home"))
+    for name in ("HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(name, home)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    # Windows ignores the variables above when it is asked for this folder.
+    monkeypatch.setattr("scansort.core.config._windows_documents_folder", lambda: None)
+
+    for name in ("get_password", "set_password", "delete_password"):
+        monkeypatch.setattr(f"keyring.{name}", lambda *args: None)
+
+    registry = MagicMock()
+    registry.OpenKey.side_effect = FileNotFoundError
+    monkeypatch.setattr("scansort.platform.autorun._winreg", registry)
+    monkeypatch.setattr("scansort.platform.context_menu._winreg", registry)
+
+
+class FakeRegistry:
+    """In-memory stand-in for the current user's part of ``winreg``."""
+
+    HKEY_CURRENT_USER, REG_SZ, KEY_READ, KEY_SET_VALUE = "HKCU", 1, 1, 2
+
+    def __init__(self) -> None:
+        self.keys: dict[str, dict] = {}
+        self.written: list[tuple[str, str]] = []
+
+    def OpenKey(self, hive, path, reserved=0, access=0):
+        if path not in self.keys:
+            raise FileNotFoundError(path)
+        return nullcontext(path)
+
+    def CreateKeyEx(self, hive, path, reserved=0, access=0):
+        self.keys.setdefault(path, {})
+        return nullcontext(path)
+
+    CreateKey = CreateKeyEx
+
+    def QueryValueEx(self, key, name):
+        if name not in self.keys[key]:
+            raise FileNotFoundError(name)
+        return self.keys[key][name], self.REG_SZ
+
+    def SetValueEx(self, key, name, reserved, kind, value) -> None:
+        self.keys[key][name] = value
+        self.written.append((key, name))
+
+    def DeleteValue(self, key, name) -> None:
+        if self.keys[key].pop(name, None) is None:
+            raise FileNotFoundError(name)
+
+
+@pytest.fixture
+def fake_registry(monkeypatch, _isolate_user_state) -> FakeRegistry:
+    """Simulate Windows with an empty registry."""
+    registry = FakeRegistry()
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr("scansort.platform.autorun._winreg", registry)
+    monkeypatch.setattr("scansort.platform.context_menu._winreg", registry)
+    return registry
 
 
 class _HermeticTrayIcon:
@@ -73,6 +143,8 @@ class _HermeticTrayIcon:
 @pytest.fixture(autouse=True)
 def _isolate_pystray(monkeypatch):
     """Keep pystray system tray hermetic across tests."""
+    # The X11 backend opens the display as soon as it is imported.
+    monkeypatch.setenv("PYSTRAY_BACKEND", "dummy")
     import pystray
 
     monkeypatch.setattr(pystray, "Icon", _HermeticTrayIcon)

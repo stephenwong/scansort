@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from scansort.cli.args import CliArgs
+from scansort.cli.history import configured_fallback_folder
 from scansort.core.config import get_default_app_dir, load_config
 from scansort.core.constants import HISTORY_JSONL_NAME
+from scansort.core.timeutil import format_sydney_minute
 
 
 def _resolve_paths() -> tuple[Path, Path, Path, Path]:
@@ -43,7 +45,11 @@ def _summary_best_effort() -> dict[str, Any]:
 
     app_dir = get_default_app_dir()
     try:
-        return memory_summary(memory_db_path_for(app_dir), app_dir / HISTORY_JSONL_NAME)
+        return memory_summary(
+            memory_db_path_for(app_dir),
+            app_dir / HISTORY_JSONL_NAME,
+            configured_fallback_folder(),
+        )
     except Exception:  # noqa: BLE001 - best-effort
         return {
             "examples": 0,
@@ -54,9 +60,13 @@ def _summary_best_effort() -> dict[str, Any]:
 
 
 def _confirm(prompt: str) -> bool:
-    """Prompt for y/N confirmation; False on EOF/interrupt or non-affirmative."""
+    """Prompt for y/N confirmation; False on EOF/interrupt or non-affirmative.
+
+    The question goes to stderr, so that stdout holds nothing but the result.
+    """
     try:
-        answer = input(prompt)
+        print(prompt, end="", file=sys.stderr, flush=True)
+        answer = input()
     except EOFError, KeyboardInterrupt:
         return False
     return answer.strip().lower() in {"y", "yes"}
@@ -67,9 +77,7 @@ def _print_summary(summary: dict[str, Any], status: str) -> None:
     calibrated = summary.get("calibrated_folders", {}) or {}
     parts = [f"{name} {float(value):.2f}" for name, value in sorted(calibrated.items())]
     calibrated_str = f"{len(parts)} ({', '.join(parts)})" if parts else "0"
-    last = summary.get("last_learned") or "—"
-    if isinstance(last, str) and "T" in last:
-        last = last.replace("T", " ")[:16]
+    last = format_sydney_minute(summary.get("last_learned")) or "—"
     print("Filing Memory:")
     print(f"  Status:           {status}")
     print(f"  Examples Learned: {examples}")
@@ -101,7 +109,9 @@ def handle_memory(parsed: argparse.Namespace) -> int:
         from scansort.classification.memory import MemoryStore
 
         try:
-            removed = MemoryStore(db_path).forget_folder(args.memory_forget_folder)
+            removed = MemoryStore(db_path).forget_folder(
+                args.memory_forget_folder, raise_errors=True
+            )
         except Exception as e:  # noqa: BLE001 - best-effort
             print(f"Error forgetting folder: {e}", file=sys.stderr)
             return 1
@@ -116,16 +126,26 @@ def handle_memory(parsed: argparse.Namespace) -> int:
         return 0
 
     if args.memory_clear:
+        if sys.stdin is None:  # the packaged app is a windowed program
+            print(
+                "Error: ScanSort cannot ask for confirmation here, because it has no "
+                "keyboard input. Use the 'Clear Memory...' button in Settings instead.",
+                file=sys.stderr,
+            )
+            return 1
         if not _confirm(
             "Clear all learned examples? ScanSort will re-learn from filing "
             "history on the next scan unless memory is turned off. [y/N]: "
         ):
+            if args.json:
+                print(json.dumps({"cleared": False}, indent=2))
+                return 0
             print("Clear cancelled.")
             return 0
         from scansort.classification.memory import MemoryStore
 
         try:
-            cleared = MemoryStore(db_path).clear()
+            cleared = MemoryStore(db_path).clear(raise_errors=True)
         except Exception as e:  # noqa: BLE001 - best-effort
             print(f"Error clearing memory: {e}", file=sys.stderr)
             return 1
@@ -138,13 +158,32 @@ def handle_memory(parsed: argparse.Namespace) -> int:
     if args.memory_rebuild:
         from scansort.classification.memory import rebuild_memory
 
+        if status == "Disabled":
+            print(
+                "Error: filing memory is turned off. Turn it on with "
+                "'scansort config --rag-memory enable' first.",
+                file=sys.stderr,
+            )
+            return 1
         try:
-            count = rebuild_memory(db_path, history_path, lock_path)
+            count = rebuild_memory(
+                db_path,
+                history_path,
+                lock_path,
+                review_folder=configured_fallback_folder(),
+                raise_errors=True,
+            )
         except Exception as e:  # noqa: BLE001 - best-effort
             print(f"Error rebuilding memory: {e}", file=sys.stderr)
+            # A damaged store is cleared before its second attempt, which can fail too.
+            if _summary_best_effort()["examples"]:
+                print("The learned examples were kept.", file=sys.stderr)
             return 1
         if args.json:
             print(json.dumps({"rebuilt": count}, indent=2))
+            return 0
+        if count == 0 and _summary_best_effort()["examples"]:
+            print("No filing history was found. The learned examples were kept.")
             return 0
         print(f"Rebuilt filing memory: {count} examples from history.")
         return 0
@@ -154,7 +193,9 @@ def handle_memory(parsed: argparse.Namespace) -> int:
 
         try:
             limit = args.limit if args.limit is not None else 20
-            rows = MemoryStore(db_path).list_examples(limit=limit)
+            if limit <= 0:
+                limit = sys.maxsize
+            rows = MemoryStore(db_path).list_examples(limit=limit, raise_errors=True)
         except Exception as e:  # noqa: BLE001 - best-effort
             print(f"Error listing memory: {e}", file=sys.stderr)
             return 1
@@ -169,7 +210,7 @@ def handle_memory(parsed: argparse.Namespace) -> int:
         for row in rows:
             folder = str(row.get("folder", ""))[:28]
             summary = str(row.get("summary", ""))[:38]
-            learned = str(row.get("timestamp", ""))[:16].replace("T", " ")
+            learned = format_sydney_minute(row.get("timestamp"))
             state = str(row.get("status", ""))
             print(f"{folder:<30} {summary:<40} {learned:<16} {state:<12}")
         return 0

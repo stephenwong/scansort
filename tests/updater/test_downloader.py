@@ -144,6 +144,60 @@ def test_download_release_cleans_up_on_transport_error(tmp_path: Path):
     assert not dest.exists()
 
 
+def test_download_release_stops_after_the_time_limit(tmp_path: Path, monkeypatch):
+    import http.client
+    import time
+
+    monkeypatch.setattr("scansort.updater.downloader.DOWNLOAD_TIME_LIMIT", 0.02)
+    info = replace(_stage_info(tmp_path), size_bytes=None, sha256=None)
+    body_size = 200
+
+    class _SlowConnection(io.RawIOBase):
+        """Deliver the headers at once and then one byte per read."""
+
+        headers = b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n"
+        delivered = 0
+
+        def makefile(self, mode):
+            return io.BufferedReader(self)
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            data, self.headers = self.headers, b""
+            if not data and self.delivered < body_size:
+                time.sleep(0.001)
+                data = b"x"
+                self.delivered += 1
+            buffer[: len(data)] = data
+            return len(data)
+
+    connection = _SlowConnection()
+
+    def opener(request, timeout=None):
+        response = http.client.HTTPResponse(connection)
+        response.begin()
+        return response
+
+    dest = tmp_path / "dl.zip"
+    with pytest.raises(UpdateError, match="not finished"):
+        download_release(info, dest, opener=opener)
+    # The error alone could also come after the whole body has arrived.
+    assert connection.delivered < body_size
+    assert not dest.exists()
+
+
+def test_download_release_keeps_a_file_whose_last_block_is_late(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr("scansort.updater.downloader.DOWNLOAD_TIME_LIMIT", -1)
+    data = _release_zip_bytes()
+    dest = tmp_path / "dl.zip"
+    download_release(_stage_info(tmp_path), dest, opener=_fake_urlopen(data))
+    assert dest.read_bytes() == data
+
+
 def test_extract_bundle_materializes_release_files(tmp_path: Path):
     zip_path = tmp_path / "release.zip"
     zip_path.write_bytes(_release_zip_bytes())
@@ -193,6 +247,44 @@ def test_extract_bundle_rejects_corrupt_archive_and_missing_exe(tmp_path: Path):
     zip_path.write_bytes(buffer.getvalue())
     with pytest.raises(UpdateError, match="ScanSort.exe"):
         extract_bundle(zip_path, tmp_path / "staged2")
+
+
+@pytest.mark.parametrize("damage", ["compressed data", "member name"])
+def test_extract_bundle_reports_damage_inside_the_archive(tmp_path: Path, damage: str):
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("ScanSort.exe", b"new-exe" * 500)
+        archive.writestr("\u00e4.txt", b"text")
+    data = bytearray(buffer.getvalue())
+    if damage == "compressed data":
+        # The data follows the 30 byte header and the name of the first member.
+        data[30 + len("ScanSort.exe")] = 0xFF
+    else:
+        data = data.replace("\u00e4".encode(), b"\xff\xfe")
+    zip_path = tmp_path / "damaged.zip"
+    zip_path.write_bytes(data)
+
+    with pytest.raises(UpdateError, match="corrupt"):
+        extract_bundle(zip_path, tmp_path / "staged")
+
+
+@pytest.mark.parametrize("method", ["ZIP_LZMA", "ZIP_ZSTANDARD"])
+def test_extract_bundle_reports_a_damaged_method_field(tmp_path: Path, method: str):
+    """A wrong number hands the data to a decompressor with its own error type."""
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ScanSort.exe", bytes(100))
+    data = bytearray(buffer.getvalue())
+    data[data.index(b"PK\x01\x02") + 10] = getattr(zipfile, method)
+    zip_path = tmp_path / "damaged.zip"
+    zip_path.write_bytes(data)
+
+    with pytest.raises(UpdateError, match="corrupt"):
+        extract_bundle(zip_path, tmp_path / "staged")
 
 
 def test_download_and_stage_reuses_cached_archive(tmp_path: Path):
@@ -313,7 +405,7 @@ def test_download_release_handles_http_exception(tmp_path: Path):
         def __exit__(self, *args):
             return False
 
-        def read(self, n=-1):
+        def read1(self, n=-1):
             raise http.client.IncompleteRead(b"x", 100)
 
     def broken_opener(request, timeout=None):

@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import os
+import sys
 
 from scansort.classification.doctor import (
     render_doctor_report,
@@ -21,10 +23,26 @@ def handle_rescan(parsed: argparse.Namespace) -> int:
     cfg = _load_config_or_exit()
     if cfg is None:
         return 1
+    if not cfg.documents_root.is_dir():
+        print(
+            f"Documents folder not found: {cfg.documents_root}. "
+            "Is the drive connected?",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        os.scandir(cfg.documents_root).close()
+    except OSError as e:
+        print(f"Documents folder cannot be read: {e}", file=sys.stderr)
+        return 1
     cli = CliArgs.from_namespace(parsed)
 
     if cli.doctor:
-        report = run_doctor(cfg)
+        try:
+            report = run_doctor(cfg)
+        except (OSError, ValueError) as e:
+            print(f"Error during the folder check: {e}", file=sys.stderr)
+            return 1
         if cli.json:
             print(json.dumps(report.as_dict(), indent=2))
             return 0

@@ -154,7 +154,8 @@ def is_context_menu_enabled() -> bool:
 
     if sys.platform.startswith("linux"):
         script_file = _get_linux_nautilus_script_path()
-        return xdg_file_has_markers(script_file, "scansort file")
+        # Loose enough for the scripts that earlier versions have written.
+        return xdg_file_has_markers(script_file, " file ", '"$f"')
 
     return False
 
@@ -188,11 +189,14 @@ def enable_context_menu(executable_path: str | None = None) -> bool:
         return ok
 
     if sys.platform.startswith("linux"):
+        command = build_executable_invocation(
+            executable_path, 'file -- "$f"', shell_script=True
+        )
         content = (
             "#!/bin/sh\n"
             "# File selected documents with ScanSort\n"
             'for f in "$@"; do\n'
-            '    scansort file "$f"\n'
+            f"    {command}\n"
             "done\n"
         )
         return _enable_linux_script(_get_linux_nautilus_script_path(), content)
@@ -226,7 +230,7 @@ def is_ocr_menu_enabled() -> bool:
 
     if sys.platform.startswith("linux"):
         script_file = _get_linux_ocr_nautilus_script_path()
-        return xdg_file_has_markers(script_file, "scansort ocr-backfill")
+        return xdg_file_has_markers(script_file, " ocr-backfill ", '"$f"')
 
     return False
 
@@ -249,11 +253,14 @@ def enable_ocr_menu(executable_path: str | None = None) -> bool:
         return ok
 
     if sys.platform.startswith("linux"):
+        command = build_executable_invocation(
+            executable_path, 'ocr-backfill -- "$f"', shell_script=True
+        )
         content = (
             "#!/bin/sh\n"
             "# Make selected PDFs searchable with ScanSort\n"
             'for f in "$@"; do\n'
-            '    scansort ocr-backfill "$f"\n'
+            f"    {command}\n"
             "done\n"
         )
         return _enable_linux_script(_get_linux_ocr_nautilus_script_path(), content)

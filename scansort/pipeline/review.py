@@ -1,40 +1,62 @@
 """Interactive review and self-learning queue management for unfiled scans."""
 
+import contextlib
 import json
 import logging
 import os
 import re
-import shutil
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pypdf.errors import DeprecationError as PyPdfDeprecationError
-from pypdf.errors import PyPdfError
-
 from scansort.classification.hints import add_folder_hint, get_default_hints_path
-from scansort.classification.memory import MemoryStore, memory_db_path_for
-from scansort.classification.models import sanitize_date, sanitize_description
+from scansort.classification.memory import (
+    MemoryStore,
+    _is_boilerplate_summary,
+    memory_db_path_for,
+)
+from scansort.classification.models import (
+    _valid_yymmdd,
+    sanitize_date,
+    sanitize_description,
+)
+from scansort.classification.taxonomy import (
+    FolderMapper,
+    find_existing_folder,
+    folder_is_discoverable,
+)
 from scansort.core.config import AppConfig, get_default_app_dir
 from scansort.core.constants import (
+    DRY_RUN_REFUSAL,
+    FOLDER_MAP_FILENAME,
     HISTORY_CSV_NAME,
     HISTORY_JSONL_NAME,
     REVIEW_NEEDED_DIR,
+    STATUS_DISMISSED,
+    STATUS_FAILED,
     SUPPORTED_EXTENSIONS,
 )
 from scansort.core.fs import (
+    folder_key,
     interprocess_file_lock,
+    is_review_folder,
     normalize_relative_folder,
     relative_folder_is_safe,
+    remove_file,
+    remove_link,
 )
 from scansort.document.converter import convert_to_pdf
-from scansort.document.metadata import process_pdf_metadata_and_rotation
+from scansort.document.metadata import (
+    is_signed_pdf,
+    process_pdf_metadata_and_rotation,
+)
 from scansort.logging.audit import AuditLogger
 from scansort.pipeline.dispatcher import (
     OPERATIONS_LOCK_FILENAME,
-    resolve_collision,
+    move_into,
     resolve_destination_dir,
     resolve_duplicates_dir,
 )
@@ -43,7 +65,9 @@ from scansort.pipeline.hasher import check_duplicate, compute_file_sha256
 logger = logging.getLogger(__name__)
 
 _SUGGESTED_FOLDER_REGEX = re.compile(r"suggested ['\"]([^'\"]+)['\"]", re.IGNORECASE)
-_FILENAME_DATE_REGEX = re.compile(r"^(\d{6})_(.+)$")
+_FILENAME_DATE_REGEX = re.compile(r"^(\d{8}|\d{6})_(.+)$")
+_COLLISION_COUNTER_REGEX = re.compile(r"^(.+)_[1-9]\d?$")
+_TYPED_DATE_REGEX = re.compile(r"\d{6}|\d{8}|\d{4}[-/]\d{2}[-/]\d{2}")
 
 
 @dataclass
@@ -64,6 +88,17 @@ class ReviewItem:
     document_date: str = ""
     description: str = ""
     status: str = "UNKNOWN"
+    listed_stat: tuple[int, int] | None = None
+    # Set when filing has removed the copy and print restrictions of the PDF.
+    unlocked: bool = False
+
+
+def _check_still_listed(item: "ReviewItem") -> None:
+    st = item.file_path.stat()
+    if item.listed_stat and item.listed_stat != (st.st_size, st.st_mtime_ns):
+        raise FileNotFoundError(
+            f"{item.filename} is no longer the document that was listed; reopen Review"
+        )
 
 
 def _extract_suggested_from_rationale(rationale: str) -> str:
@@ -82,26 +117,60 @@ def _extract_date_and_desc(filename: str) -> tuple[str, str]:
     """Extract (YYMMDD, Description) from filename, or defaults if not formatted."""
     stem = Path(filename).stem
     m = _FILENAME_DATE_REGEX.match(stem)
-    if m:
-        date_part = sanitize_date(m.group(1))
-        desc_part = sanitize_description(m.group(2))
-        return date_part, desc_part
+    date_part = _valid_yymmdd(m.group(1)) if m else None
+    if m and date_part:
+        return date_part, sanitize_description(m.group(2))
     return sanitize_date(None), sanitize_description(stem)
+
+
+def _parse_typed_date(document_date: str) -> str:
+    """Return YYMMDD for a date typed by the reviewer; empty means today.
+
+    Raises:
+        ValueError: If the text is not a real date in a year-first form. Day-first
+            dates cannot be told apart from year-first ones, so nothing is guessed.
+    """
+    text = unicodedata.normalize("NFKC", str(document_date or "")).strip()
+    if not text:
+        return sanitize_date(None)
+    parsed = (
+        _valid_yymmdd(re.sub(r"[-/]", "", text))
+        if _TYPED_DATE_REGEX.fullmatch(text)
+        else None
+    )
+    if parsed is None:
+        raise ValueError(
+            f"'{text}' is not a valid date. Enter it as YYMMDD, e.g. 260901."
+        )
+    return parsed
+
+
+def _path_key(path: str | Path) -> str:
+    """Return the key under which history paths are compared, without disk access."""
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _name_key(folder: object, filename: str) -> str:
+    """Return the key of a file name within its folder below the documents root."""
+    return os.path.normcase(f"{folder}/{filename}")
 
 
 def _load_history_index(
     history_path: Path,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Build destination-path and new-filename lookup maps from ``history.jsonl``.
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
+    """Build lookup maps from ``history.jsonl``.
 
-    Malformed lines are skipped; an unreadable file degrades to empty maps.
+    Returns the rows by destination path, the rows by folder and new filename, and
+    the target folder of every merged folder. Malformed lines are skipped; an
+    unreadable file degrades to empty maps.
     """
     path_map: dict[str, dict[str, Any]] = {}
     name_map: dict[str, dict[str, Any]] = {}
+    merged_folders: dict[str, str] = {}
     if not history_path.exists():
-        return path_map, name_map
+        return path_map, name_map, merged_folders
     try:
-        with open(history_path, encoding="utf-8") as f:
+        with open(history_path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 line_str = line.strip()
                 if not line_str:
@@ -111,21 +180,51 @@ def _load_history_index(
                     if isinstance(rec, dict):
                         dest_p = rec.get("destination_path")
                         if dest_p:
-                            try:
-                                norm_dest = os.path.normcase(
-                                    os.path.abspath(str(dest_p))
-                                )
-                                path_map[norm_dest] = rec
-                            except OSError, ValueError:
-                                pass
+                            with contextlib.suppress(OSError, ValueError):
+                                path_map[_path_key(str(dest_p))] = rec
+                        if rec.get("restored_path"):
+                            with contextlib.suppress(OSError, ValueError):
+                                key = _path_key(str(rec["restored_path"]))
+                                old_sha = path_map.get(key, {}).get("sha256")
+                                # The row from before the filing says more, but
+                                # another document may have had the path since.
+                                if old_sha != rec.get("sha256"):
+                                    # Only the notice still tells of a failed scan:
+                                    # its own row has no digest, and for an image
+                                    # another path.
+                                    failed = _is_boilerplate_summary(rec.get("summary"))
+                                    path_map[key] = (
+                                        rec | {"status": STATUS_FAILED}
+                                        if failed
+                                        else rec
+                                    )
                         new_fn = rec.get("new_filename")
                         if new_fn:
-                            name_map[new_fn] = rec
+                            name_map[
+                                _name_key(rec.get("destination_folder"), new_fn)
+                            ] = rec
+                        if rec.get("merged_from"):
+                            merged_folders[folder_key(rec["merged_from"])] = str(
+                                rec.get("destination_folder") or ""
+                            )
                 except json.JSONDecodeError:
                     continue
     except (OSError, UnicodeError) as e:
         logger.warning("Could not read history for review correlation: %s", e)
-    return path_map, name_map
+    return path_map, name_map, merged_folders
+
+
+def _follow_merges(folder: str, merged_folders: dict[str, str], docs_root: Path) -> str:
+    """Return the folder that a merged and removed *folder* went into, else *folder*."""
+    seen: set[str] = set()
+    while (
+        (key := folder_key(folder)) in merged_folders
+        and key not in seen
+        and not (docs_root / folder).is_dir()
+    ):
+        seen.add(key)
+        folder = merged_folders[key]
+    return folder
 
 
 def get_review_queue(
@@ -143,8 +242,11 @@ def get_review_queue(
     Returns:
         List of ReviewItem objects sorted by modification time descending.
     """
-    review_dir = docs_root / fallback_folder
-    if not review_dir.exists() or not review_dir.is_dir():
+    # First, because Windows can refuse to resolve a path on an offline drive.
+    if not docs_root.is_dir():
+        return []
+    review_dir = resolve_destination_dir(docs_root, fallback_folder)
+    if not review_dir.is_dir():
         return []
 
     dup_dir = resolve_duplicates_dir(docs_root, fallback_folder)
@@ -169,7 +271,7 @@ def get_review_queue(
 
     # Build history lookup index only when unreviewed files actually exist.
     h_path = history_path or (get_default_app_dir() / HISTORY_JSONL_NAME)
-    path_map, name_map = _load_history_index(h_path)
+    path_map, name_map, merged_folders = _load_history_index(h_path)
 
     items: list[ReviewItem] = []
 
@@ -181,14 +283,11 @@ def get_review_queue(
         except OSError:
             continue
 
-        norm_raw = os.path.normcase(os.path.abspath(file_path))
-        norm_resolved = os.path.normcase(str(file_path.resolve()))
-        rec = (
-            path_map.get(norm_resolved)
-            or path_map.get(norm_raw)
-            or name_map.get(file_path.name)
-            or {}
-        )
+        resolved = file_path.resolve()
+        own = path_map.get(_path_key(resolved)) or path_map.get(_path_key(file_path))
+        # After the documents folder was moved only the place below it still matches.
+        relative_folder = resolved.parent.relative_to(docs_root_resolved).as_posix()
+        rec = own or name_map.get(_name_key(relative_folder, resolved.name)) or {}
 
         summary = str(rec.get("summary", "") or "").strip()
         doc_type = str(rec.get("document_type", "Other") or "Other")
@@ -198,16 +297,28 @@ def get_review_queue(
             confidence = 0.0
         confidence = min(max(confidence, 0.0), 1.0)
 
-        suggested = str(rec.get("suggested_folder", "") or "").strip()
+        # Not stripped: a folder name on disk can start or end with a blank.
+        suggested = str(rec.get("suggested_folder", "") or "")
         rationale = str(rec.get("routing_rationale", "") or "").strip()
-        if not suggested and rationale:
+        if not suggested.strip():
             suggested = _extract_suggested_from_rationale(rationale)
+        suggested = _follow_merges(suggested, merged_folders, docs_root)
+        if is_review_folder(suggested, fallback_folder):
+            suggested = ""
 
         reasoning = str(rec.get("folder_reasoning", "") or "").strip()
-        sha256 = str(rec.get("sha256", "") or "")
+        # Only the row of this very path describes the content of this file.
+        sha256 = str((own or {}).get("sha256", "") or "")
         status = str(rec.get("status", "UNKNOWN") or "UNKNOWN")
 
-        date_val, desc_val = _extract_date_and_desc(file_path.name)
+        # Offer the title without the counter that a name collision added.
+        title_name = file_path.name
+        counter = _COLLISION_COUNTER_REGEX.match(file_path.stem)
+        if counter:
+            plain = file_path.with_name(counter.group(1) + file_path.suffix)
+            if plain.exists() or _path_key(plain) in path_map:
+                title_name = plain.name
+        date_val, desc_val = _extract_date_and_desc(title_name)
 
         items.append(
             ReviewItem(
@@ -225,6 +336,7 @@ def get_review_queue(
                 document_date=date_val,
                 description=desc_val,
                 status=status,
+                listed_stat=(stat.st_size, stat.st_mtime_ns),
             )
         )
 
@@ -259,7 +371,7 @@ def _build_review_audit_entry(
     # penalizes the suggestion (never the human-corrected destination).
     # Legacy rows without a suggestion keep the historical shape.
     if item.suggested_folder and item.suggested_folder.strip():
-        entry["suggested_folder"] = item.suggested_folder.strip()
+        entry["suggested_folder"] = item.suggested_folder
     return entry
 
 
@@ -277,7 +389,8 @@ def _convert_review_source_to_pdf(item: ReviewItem) -> tuple[Path, Path | None]:
         tmp_dir.mkdir(parents=True, exist_ok=True)
         converted_pdf = convert_to_pdf(
             source_path,
-            output_path=tmp_dir / f"{source_path.stem}_{os.getpid()}.pdf",
+            # The full name may already be as long as the file system allows.
+            output_path=tmp_dir / f"{source_path.stem[:40]}_{os.getpid()}.pdf",
         )
         return converted_pdf, converted_pdf
     except Exception as conv_err:  # noqa: BLE001 - best-effort conversion
@@ -287,6 +400,15 @@ def _convert_review_source_to_pdf(item: ReviewItem) -> tuple[Path, Path | None]:
             conv_err,
         )
         return source_path, None
+
+
+def _move_document(source: Path, folder: Path, name: str, *, staged: bool) -> Path:
+    """Move *source* to *folder*; of a link, copy the document and remove the link."""
+    is_link = source.is_symlink()
+    dest = move_into(source, folder, name, keep_source=is_link, staged=staged)
+    if is_link:
+        remove_link(source)
+    return dest
 
 
 def _route_review_duplicate(
@@ -302,20 +424,9 @@ def _route_review_duplicate(
     """Route a manual review-filing duplicate to the duplicates folder (invariant D)."""
     clean_fallback = config.fallback_folder.strip("/\\")
     dup_dir = resolve_duplicates_dir(config.documents_root, clean_fallback)
-    dup_dir.mkdir(parents=True, exist_ok=True)
-    dup_dest = resolve_collision(dup_dir, desired_name)
-    try:
-        shutil.move(str(source_path), str(dup_dest))
-    except OSError:
-        try:
-            dup_dest.unlink(missing_ok=True)
-        except OSError as cleanup_err:
-            logger.warning(
-                "Could not remove partial duplicate destination %s: %s",
-                dup_dest,
-                cleanup_err,
-            )
-        raise
+    dup_dest = _move_document(
+        source_path, dup_dir, desired_name, staged=source_path != item.file_path
+    )
 
     folder_str = str(dup_dir.relative_to(config.documents_root.resolve())).replace(
         "\\", "/"
@@ -337,6 +448,31 @@ def _route_review_duplicate(
     )
     logger.info("Duplicate review item routed: %s -> %s", item.filename, dup_dest)
     return dup_dest
+
+
+def _remove_leftover(path: Path) -> None:
+    """Delete a consumed file; a failure must not turn a finished filing into an error."""
+    try:
+        if path.exists():
+            remove_file(path)
+    except OSError as e:
+        logger.warning("Could not remove %s after review filing: %s", path, e)
+
+
+def _announce_folder(folder: str, config: AppConfig, app_dir: Path) -> None:
+    """Refresh the cached folder list when *folder* is missing from it.
+
+    The running classifier notices the rewritten file; without it the new folder
+    would stay unknown until the cache expires.
+    """
+    mapper = FolderMapper(
+        config.documents_root,
+        cache_path=app_dir / FOLDER_MAP_FILENAME,
+        max_depth=config.max_folder_depth,
+        fallback_folder=config.fallback_folder,
+    )
+    if folder not in mapper.get_taxonomy():
+        mapper.refresh()
 
 
 def file_reviewed_item(
@@ -371,27 +507,45 @@ def file_reviewed_item(
             anyway, False to route to ``_Review_Needed/Duplicates/``.
         on_indexed: Optional callback invoked with whether the filing was
             actually indexed into filing memory (False when memory is disabled,
-            the record was ineligible, or the write failed), so presentation
-            layers never claim a learned filing that did not happen.
+            the record was ineligible, the write failed, or the taxonomy scan
+            never lists the folder), so presentation layers never claim a
+            learned filing that did not happen.
 
     Returns:
         Final destination Path of the filed document.
 
     Raises:
-        ValueError: If target_folder violates safety checks or source file is missing.
+        ValueError: If Dry-Run Mode is on, if target_folder is not an ordinary
+            folder below the documents root, or if document_date is not a valid date.
+        FileNotFoundError: If the document is gone or another file has its name.
     """
+    if config.dry_run:
+        raise ValueError(DRY_RUN_REFUSAL)
     clean_target = str(target_folder).strip()
     if not relative_folder_is_safe(clean_target):
         raise ValueError(f"Unsafe destination folder: '{clean_target}'")
 
-    normalized_folder = normalize_relative_folder(clean_target)
+    normalized_folder = find_existing_folder(
+        str(target_folder),
+        config.documents_root,
+        config.max_folder_depth,
+        config.fallback_folder,
+    )
+    if is_review_folder(normalized_folder, config.fallback_folder):
+        raise ValueError(
+            f"'{clean_target}' belongs to the review folder; choose another folder"
+        )
     dest_dir = resolve_destination_dir(config.documents_root, normalized_folder)
     if not dest_dir.resolve().is_relative_to(config.documents_root.resolve()):
         raise ValueError(
             f"Destination '{dest_dir}' escapes documents root '{config.documents_root}'"
         )
 
-    clean_date = sanitize_date(document_date)
+    # An unusable target resolves to the review folder instead of an error.
+    if dest_dir != (config.documents_root / normalized_folder).resolve():
+        raise ValueError(f"'{clean_target}' is not a folder inside the documents root")
+
+    clean_date = _parse_typed_date(document_date)
     clean_desc = sanitize_description(description)
 
     op_lock = lock_path or (get_default_app_dir() / OPERATIONS_LOCK_FILENAME)
@@ -399,7 +553,6 @@ def file_reviewed_item(
     # Invariant B: reviewed image originals are normalized to PDF (with XMP)
     # before filing; conversion failures fall back to the original extension.
     source_path, converted_pdf = _convert_review_source_to_pdf(item)
-    dest_path: Path | None = None
     try:
         suffix = source_path.suffix.lower() or ".pdf"
         desired_name = f"{clean_date}_{clean_desc}{suffix}"
@@ -415,27 +568,39 @@ def file_reviewed_item(
             if item.sha256 and item.sha256 != "UNKNOWN"
             else compute_file_sha256(item.file_path)
         )
+        # A retry after a failed move finds the file already rewritten.
+        item.sha256 = file_hash
 
         # Consult the user before taking the cross-process lock so the interactive
         # prompt never blocks another process's critical section.
         file_anyway = False
         if on_duplicate is not None:
             pre_existing = check_duplicate(
-                file_hash, jsonl_path, ignore_path=item.file_path
+                file_hash,
+                jsonl_path,
+                ignore_path=item.file_path,
+                docs_root=config.documents_root,
             )
             if pre_existing is not None:
                 file_anyway = bool(on_duplicate(pre_existing))
 
         indexed = False
         with interprocess_file_lock(op_lock):
-            dest_dir.mkdir(parents=True, exist_ok=True)
-
             if not source_path.exists():
-                raise FileNotFoundError(f"Source file {item.file_path} no longer exists")
+                raise FileNotFoundError(
+                    f"Source file {item.file_path} no longer exists"
+                )
+            _check_still_listed(item)
 
             # Re-verify duplicates atomically with the move (invariant D).
-            race_record = check_duplicate(file_hash, jsonl_path, ignore_path=item.file_path)
-            if race_record is not None and not file_anyway:
+            race_record = check_duplicate(
+                file_hash,
+                jsonl_path,
+                ignore_path=item.file_path,
+                docs_root=config.documents_root,
+            )
+            is_duplicate = race_record is not None and not file_anyway
+            if is_duplicate:
                 dest_path = _route_review_duplicate(
                     item=item,
                     source_path=source_path,
@@ -446,52 +611,64 @@ def file_reviewed_item(
                     csv_path=csv_path,
                 )
             else:
-                dest_path = resolve_collision(dest_dir, desired_name)
-
                 # Update PDF metadata in-place before moving if PDF
                 if source_path.suffix.lower() == ".pdf":
                     try:
+                        data = source_path.read_bytes()
                         process_pdf_metadata_and_rotation(
                             pdf_path=source_path,
                             output_path=source_path,
                             title=clean_desc,
-                            subject=item.summary,
+                            # A status notice is not a summary: keep the
+                            # document's own subject.
+                            subject=(
+                                None
+                                if _is_boilerplate_summary(item.summary)
+                                else item.summary
+                            ),
                             keywords=[item.document_type, normalized_folder],
                         )
-                    except (OSError, ValueError, PyPdfError, PyPdfDeprecationError) as e:
+                        # Before the move: a retry finds the PDF already unlocked.
+                        if b"/Encrypt" in data and not is_signed_pdf(data):
+                            item.unlocked = True
+                            logger.warning(
+                                "Copy and print restrictions removed: %s",
+                                item.filename,
+                            )
+                    except Exception as e:  # noqa: BLE001 - metadata is best-effort
                         logger.warning(
                             "Could not update metadata during review filing: %s", e
                         )
 
+                if item.listed_stat and item.file_path.exists():
+                    st = item.file_path.stat()
+                    item.listed_stat = (st.st_size, st.st_mtime_ns)
+                # Before the move: a filed PDF that cannot be read must not turn a
+                # finished filing into an error.
+                filed_hash = compute_file_sha256(source_path)
                 # Move file atomically to destination
-                try:
-                    shutil.move(str(source_path), str(dest_path))
-                except OSError:
-                    try:
-                        dest_path.unlink(missing_ok=True)
-                    except OSError as cleanup_err:
-                        logger.warning(
-                            "Could not remove partial destination %s: %s",
-                            dest_path,
-                            cleanup_err,
-                        )
-                    raise
+                dest_path = _move_document(
+                    source_path,
+                    dest_dir,
+                    desired_name,
+                    staged=converted_pdf is not None,
+                )
 
                 audit_logger = AuditLogger(
                     jsonl_path=jsonl_path,
                     csv_path=csv_path,
                     mirror_csv_path=config.mirror_csv_path,
                 )
-                audit_logger.log_scan(
-                    _build_review_audit_entry(
-                        item,
-                        status="REVIEWED",
-                        sha256=file_hash,
-                        new_filename=dest_path.name,
-                        destination_folder=normalized_folder,
-                        destination_path=str(dest_path),
-                    )
+                reviewed_entry = _build_review_audit_entry(
+                    item,
+                    status="REVIEWED",
+                    sha256=file_hash,
+                    new_filename=dest_path.name,
+                    destination_folder=normalized_folder,
+                    destination_path=str(dest_path),
                 )
+                reviewed_entry["filed_sha256"] = filed_hash
+                audit_logger.log_scan(reviewed_entry)
 
                 # Self-improving memory: index the human-corrected filing under
                 # the operations lock so the next similar scan retrieves it.
@@ -499,16 +676,10 @@ def file_reviewed_item(
                 if config.rag_memory_enabled:
                     try:
                         indexed = bool(
-                            MemoryStore(memory_db_path_for(jsonl_path.parent)).index_record(
-                                {
-                                    "sha256": file_hash,
-                                    "destination_folder": normalized_folder,
-                                    "summary": item.summary,
-                                    "document_type": item.document_type,
-                                    "suggested_folder": item.suggested_folder,
-                                    "status": "REVIEWED",
-                                }
-                            )
+                            MemoryStore(
+                                memory_db_path_for(jsonl_path.parent),
+                                config.fallback_folder,
+                            ).index_record(reviewed_entry)
                         )
                     except Exception as e:  # noqa: BLE001 - memory never breaks filing
                         logger.warning("RAG memory index failed: %s", e)
@@ -526,7 +697,7 @@ def file_reviewed_item(
                             keyword_hint.strip(),
                             normalized_folder,
                         )
-                    except OSError as e:
+                    except (OSError, ValueError) as e:
                         logger.warning(
                             "Could not save keyword hint for %s: %s",
                             normalized_folder,
@@ -534,18 +705,24 @@ def file_reviewed_item(
                         )
 
         # Report the real indexing outcome outside the operations lock so callers
-        # (CLI/GUI) only claim a learned filing when one actually happened.
+        # (CLI/GUI) only claim a learned filing when one actually happened. An
+        # example for a folder that the scan never lists has no effect.
+        discoverable = folder_is_discoverable(
+            normalized_folder, config.max_folder_depth
+        )
         if on_indexed is not None:
-            on_indexed(indexed)
+            on_indexed(indexed and discoverable)
 
-    finally:
         if converted_pdf is not None:
-            converted_pdf.unlink(missing_ok=True)
             # The image was converted and its PDF filed; the consumed original
             # must not linger in _Review_Needed and reappear in the queue.
-            if dest_path is not None and dest_path.exists() and item.file_path.exists():
-                item.file_path.unlink(missing_ok=True)
+            _remove_leftover(item.file_path)
+    finally:
+        if converted_pdf is not None:
+            _remove_leftover(converted_pdf)
 
+    if discoverable and not is_duplicate:
+        _announce_folder(normalized_folder, config, jsonl_path.parent)
     logger.info("Reviewed and filed scan: %s -> %s", item.filename, dest_path)
     return dest_path
 
@@ -557,7 +734,7 @@ def dismiss_review_item(
     lock_path: Path | None = None,
     mirror_csv_path: Path | None = None,
     docs_root: Path | None = None,
-) -> None:
+) -> bool:
     """Safely delete an unwanted or corrupt item from review needed.
 
     Args:
@@ -568,6 +745,9 @@ def dismiss_review_item(
         mirror_csv_path: Optional path to the Documents mirror CSV.
         docs_root: Optional managed Documents root; when supplied, the item must
             resolve inside it or ``ValueError`` is raised (invariant G).
+
+    Returns:
+        Whether the file was deleted; False if it was already gone.
     """
     if docs_root is not None and not item.file_path.resolve().is_relative_to(
         docs_root.resolve()
@@ -578,8 +758,13 @@ def dismiss_review_item(
 
     op_lock = lock_path or (get_default_app_dir() / OPERATIONS_LOCK_FILENAME)
     with interprocess_file_lock(op_lock):
-        if item.file_path.exists():
-            item.file_path.unlink()
+        try:
+            item.file_path.stat()
+        except FileNotFoundError:
+            logger.info("%s is already gone; nothing was deleted", item.file_path)
+            return False
+        _check_still_listed(item)
+        remove_file(item.file_path)
 
         app_dir = get_default_app_dir()
         audit_logger = AuditLogger(
@@ -590,7 +775,7 @@ def dismiss_review_item(
         audit_logger.log_scan(
             _build_review_audit_entry(
                 item,
-                status="DISMISSED",
+                status=STATUS_DISMISSED,
                 sha256=item.sha256 or "UNKNOWN",
                 new_filename="",
                 destination_folder="",
@@ -598,3 +783,4 @@ def dismiss_review_item(
             )
         )
     logger.info("Dismissed and deleted unneeded scan: %s", item.filename)
+    return True

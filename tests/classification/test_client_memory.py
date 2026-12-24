@@ -11,17 +11,15 @@ from scansort.core.constants import MEMORY_EXAMPLE_SUMMARY_CHARS
 
 
 def _payload(folder="Health/Dental", confidence=0.95):
-    return json.dumps(
-        {
-            "document_date": "260901",
-            "description": "Dental_Invoice",
-            "target_folder": folder,
-            "confidence": confidence,
-            "orientation_correction": 0,
-            "document_type": "Invoice",
-            "summary": "Dental checkup invoice",
-        }
-    )
+    return {
+        "document_date": "260901",
+        "description": "Dental_Invoice",
+        "target_folder": folder,
+        "confidence": confidence,
+        "orientation_correction": 0,
+        "document_type": "Invoice",
+        "summary": "Dental checkup invoice",
+    }
 
 
 def test_prompt_byte_identical_without_memory():
@@ -188,7 +186,7 @@ def test_global_threshold_unchanged_without_memory():
 def test_classify_document_passes_memory_through(minimal_pdf: Path):
     mock_client = MagicMock()
     mock_response = MagicMock()
-    mock_response.text = _payload(confidence=0.95)
+    mock_response.text = json.dumps(_payload(confidence=0.95))
     mock_client.models.generate_content.return_value = mock_response
 
     classifier = GeminiClassifier(api_key="AIzaSyDummyKey123")

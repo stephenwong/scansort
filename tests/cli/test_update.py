@@ -3,6 +3,8 @@
 import json
 import os
 import sys
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -24,6 +26,10 @@ NEXT_VERSION = f"{_current_v[0] + 1}.0.0"
 NEXT_TAG = f"v{NEXT_VERSION}"
 NEXT_ZIP = f"ScanSort-{NEXT_TAG}-windows-x64.zip"
 NEXT_URL = f"https://github.com/{GITHUB_REPO}/releases/download/{NEXT_TAG}/{NEXT_ZIP}"
+NEXT_PAYLOAD = {
+    "tag_name": NEXT_TAG,
+    "assets": [{"name": NEXT_ZIP, "browser_download_url": NEXT_URL}],
+}
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +43,43 @@ def _fake_msvcrt(monkeypatch):
     fake.LK_UNLCK = 0
     fake.locking = MagicMock()
     monkeypatch.setitem(sys.modules, "msvcrt", fake)
+
+
+@pytest.fixture
+def toasts(monkeypatch) -> list[str]:
+    """Collect the bodies of the toasts that the update command shows."""
+    bodies: list[str] = []
+    monkeypatch.setattr(
+        "scansort.cli.update.show_toast",
+        lambda title, body, **kwargs: bodies.append(body),
+    )
+    return bodies
+
+
+@pytest.fixture
+def install_dir(tmp_path: Path, monkeypatch, make_install_tree) -> Path:
+    """Simulate a packaged Windows build for which a newer release is out."""
+    install_dir = make_install_tree(tmp_path / "Programs", marker="old")
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(install_dir / "ScanSort.exe"))
+    monkeypatch.setattr("os.chdir", MagicMock())
+    monkeypatch.setattr(
+        "scansort.cli.update.fetch_latest_release", lambda: NEXT_PAYLOAD
+    )
+
+    def stage(release, install_dir, tmp_dir):
+        name = f"ScanSort.stage-{release.version}"
+        return make_install_tree(install_dir.parent, name, "new")
+
+    monkeypatch.setattr("scansort.cli.update.download_and_stage", stage)
+    return install_dir
+
+
+def _config(tmp_path: Path, **values) -> AppConfig:
+    return AppConfig(
+        watch_folder=tmp_path / "Inbox", documents_root=tmp_path / "Docs", **values
+    )
 
 
 def test_cli_self_update_dispatches_to_updater():
@@ -124,10 +167,126 @@ def test_maybe_apply_auto_update_installs_when_release_found(
     assert args[1] == staged
     assert args[2] == NEXT_VERSION
     assert args[3] == os.getpid()
-    mock_toast.assert_called_once()
-    assert "update available" in mock_toast.call_args[0][0].lower()
+    first, last = (call.args for call in mock_toast.call_args_list)
+    assert "update available" in first[0].lower()
+    assert first[1].startswith("Downloading")
+    assert "Restarting to install it" in last[1]
     state = json.loads((app_dir / "update_state.json").read_text(encoding="utf-8"))
-    assert state["checked_at"]
+    assert state["attempted_version"] == NEXT_VERSION
+    assert "checked_at" not in state
+
+
+def test_maybe_apply_auto_update_announces_the_download_first(
+    tmp_path: Path, monkeypatch, install_dir: Path, toasts: list[str]
+):
+    shown_before: list[list[str]] = []
+
+    def failing_download(*args):
+        shown_before.append(list(toasts))
+        raise UpdateError("offline")
+
+    monkeypatch.setattr("scansort.cli.update.download_and_stage", failing_download)
+
+    assert maybe_apply_auto_update(_config(tmp_path), tmp_path / "appdata") is False
+    announcement = f"Downloading version {NEXT_VERSION}. Monitoring starts afterwards."
+    assert shown_before == [[announcement]]
+    assert toasts == [announcement]
+
+
+def test_maybe_apply_auto_update_keeps_the_check_due_after_the_hand_off(
+    tmp_path: Path, monkeypatch, install_dir: Path, toasts: list[str]
+):
+    monkeypatch.setattr("scansort.cli.update.spawn_update_helper", MagicMock())
+    cfg = _config(tmp_path, update_check_interval_days=7)
+    app_dir = tmp_path / "appdata"
+
+    assert maybe_apply_auto_update(cfg, app_dir) is True
+    assert updater.update_is_due(app_dir / "update_state.json", 7) is True
+
+
+def test_maybe_apply_auto_update_waits_after_a_failed_install(
+    tmp_path: Path,
+    monkeypatch,
+    install_dir: Path,
+    toasts: list[str],
+    make_install_tree,
+):
+    spawn = MagicMock()
+    monkeypatch.setattr("scansort.cli.update.spawn_update_helper", spawn)
+    app_dir = tmp_path / "appdata"
+    assert maybe_apply_auto_update(_config(tmp_path), app_dir) is True
+    toasts.clear()
+    for suffix in (f"stage-{NEXT_VERSION}-ready", f"helper-{NEXT_VERSION}"):
+        make_install_tree(install_dir.parent, f"ScanSort.{suffix}")
+
+    # The helper failed and started the old build again.
+    assert maybe_apply_auto_update(_config(tmp_path), app_dir) is False
+
+    spawn.assert_called_once()
+    assert toasts == [
+        f"Version {NEXT_VERSION} could not be installed. The current version keeps running."
+    ]
+    assert not list(install_dir.parent.glob("ScanSort.stage-*"))
+    assert not list(install_dir.parent.glob("ScanSort.helper-*"))
+
+    state_path = app_dir / "update_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["attempted_at"] = (datetime.now(UTC) - timedelta(days=8)).isoformat()
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    assert maybe_apply_auto_update(_config(tmp_path), app_dir) is True
+    assert spawn.call_count == 2
+
+
+def test_update_lock_is_shared_by_all_accounts_of_an_install(
+    tmp_path: Path,
+    monkeypatch,
+    install_dir: Path,
+    toasts: list[str],
+    make_install_tree,
+):
+    lock_paths: list[Path] = []
+
+    @contextmanager
+    def recording_lock(lock_path):
+        lock_paths.append(lock_path)
+        yield True
+
+    monkeypatch.setattr("scansort.cli.update.instance_guard", recording_lock)
+    monkeypatch.setattr("scansort.cli.update.spawn_update_helper", MagicMock())
+    monkeypatch.setattr(
+        "scansort.updater.process.interprocess_file_lock", recording_lock
+    )
+    monkeypatch.setattr("scansort.updater.process.launch_installed_app", MagicMock())
+    monkeypatch.setattr(
+        "scansort.updater.process.wait_for_process_exit", lambda pid: True
+    )
+
+    for account in ("alice", "bob"):
+        app_dir = tmp_path / account
+        assert maybe_apply_auto_update(_config(tmp_path), app_dir) is True
+        staged = make_install_tree(
+            install_dir.parent, f"ScanSort.stage-{NEXT_VERSION}", "new"
+        )
+        assert (
+            updater.perform_self_update(
+                1, install_dir, staged, NEXT_VERSION, app_dir=app_dir
+            )
+            == 0
+        )
+
+    assert len(lock_paths) == 4
+    assert set(lock_paths) == {install_dir.parent / "ScanSort.lock" / "update.lock"}
+
+
+def test_maybe_apply_auto_update_survives_an_unforeseen_error(
+    tmp_path: Path, monkeypatch, install_dir: Path, toasts: list[str], caplog
+):
+    monkeypatch.setattr(
+        "scansort.cli.update.download_and_stage",
+        MagicMock(side_effect=ValueError("unforeseen")),
+    )
+    assert maybe_apply_auto_update(_config(tmp_path), tmp_path / "appdata") is False
+    assert "unforeseen" in caplog.text
 
 
 def test_maybe_apply_auto_update_tolerates_chdir_failure(tmp_path: Path, monkeypatch):
@@ -193,37 +352,37 @@ def test_maybe_apply_auto_update_recovers_from_check_errors(
     assert not (app_dir / "update_state.json").exists()
 
 
+@pytest.mark.parametrize("failing_step", ["start", "copy"])
 def test_maybe_apply_auto_update_recovers_from_spawn_failure(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
+    monkeypatch,
+    install_dir: Path,
+    toasts: list[str],
+    failing_step: str,
 ):
-    from scansort.updater import UpdateError
+    if failing_step == "start":
+        monkeypatch.setattr(
+            "scansort.updater.process.subprocess.Popen",
+            MagicMock(side_effect=OSError(13, "launch denied")),
+        )
+    else:
 
-    monkeypatch.setattr("sys.platform", "win32")
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "executable", "/fake/ScanSort/ScanSort.exe", raising=False)
-    cfg = AppConfig(watch_folder=tmp_path / "Inbox", documents_root=tmp_path / "Docs")
+        def half_copy(source, target):
+            Path(target).mkdir()
+            (Path(target) / "part.dll").write_bytes(b"part")
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr("scansort.updater.process.shutil.copytree", half_copy)
     app_dir = tmp_path / "appdata"
-    payload = {
-        "tag_name": NEXT_TAG,
-        "assets": [
-            {
-                "name": NEXT_ZIP,
-                "browser_download_url": NEXT_URL,
-            }
-        ],
-    }
-    staged = tmp_path / f"ScanSort.stage-{NEXT_VERSION}"
-    staged.mkdir()
-    (staged / "ScanSort.exe").write_bytes(b"new")
-    with (
-        patch("scansort.cli.update.fetch_latest_release", return_value=payload),
-        patch("scansort.cli.update.download_and_stage", return_value=staged),
-        patch(
-            "scansort.cli.update.spawn_update_helper",
-            side_effect=UpdateError("launch denied"),
-        ),
-    ):
-        assert maybe_apply_auto_update(cfg, app_dir) is False
+
+    assert maybe_apply_auto_update(_config(tmp_path), app_dir) is False
+
+    assert not list(install_dir.parent.glob("ScanSort.stage-*"))
+    assert not list(install_dir.parent.glob("ScanSort.helper-*"))
+    assert (install_dir / "ScanSort.exe").read_bytes() == b"old"
+    assert not any("Restarting to install it" in body for body in toasts)
+    # Nothing was installed, so the next start may try the version again.
+    assert "attempted_version" not in updater.load_state(app_dir / "update_state.json")
 
 
 def test_announce_applied_update_shows_once_then_clears(tmp_path: Path, monkeypatch):
@@ -269,6 +428,36 @@ def test_announce_applied_update_cleans_stale_update_dirs(tmp_path: Path, monkey
         announce_applied_update(app_dir, install_dir=install_dir)
 
     assert not helper_dir.exists()
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_announce_applied_update_removes_the_release_archive(
+    tmp_path: Path, toasts: list[str], make_install_tree, installed: bool
+):
+    archive = tmp_path / "appdata" / "tmp" / NEXT_ZIP
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"release")
+    app_dir = tmp_path / "appdata"
+    if installed:
+        updater.record_applied_update(app_dir / "update_state.json", __version__)
+
+    announce_applied_update(app_dir, install_dir=make_install_tree(tmp_path))
+
+    # Without an installed update the archive is kept for the next attempt.
+    assert archive.exists() is not installed
+
+
+def test_announce_applied_update_is_silent_in_a_restored_older_build(
+    tmp_path: Path, toasts: list[str], make_install_tree
+):
+    app_dir = tmp_path / "appdata"
+    state_path = app_dir / "update_state.json"
+    updater.record_applied_update(state_path, NEXT_VERSION)
+
+    announce_applied_update(app_dir, install_dir=make_install_tree(tmp_path))
+
+    assert toasts == []
+    assert updater.load_state(state_path)["just_installed"] is False
 
 
 def test_main_cli_check_update_up_to_date(capsys, monkeypatch):
@@ -327,6 +516,16 @@ def test_main_cli_check_update_failure(capsys, monkeypatch):
     assert code == 1
     captured = capsys.readouterr()
     assert "Update check failed: Network error 503" in captured.err
+
+
+def test_main_cli_check_update_names_the_failure_once(capsys, monkeypatch):
+    # The feed puts the same words into the text of its errors.
+    error = UpdateError("Update check failed: offline")
+    monkeypatch.setattr(
+        "scansort.cli.update.fetch_latest_release", MagicMock(side_effect=error)
+    )
+    assert main_cli(["check-update"]) == 1
+    assert capsys.readouterr().err.strip() == "Update check failed: offline"
 
 
 def test_main_cli_check_update_json_up_to_date(capsys, monkeypatch):
@@ -391,8 +590,6 @@ def test_maybe_apply_auto_update_defers_when_update_lock_held(
     tmp_path: Path, monkeypatch
 ):
     """F56: a concurrent update must not delete a live helper's directory."""
-    from contextlib import contextmanager
-
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     exe_path = tmp_path / "Programs" / "ScanSort" / "ScanSort.exe"

@@ -3,12 +3,15 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from scansort.cli.root import main_cli
 from scansort.core.config import AppConfig
 
 
 def test_cli_rescan(capsys, tmp_path: Path):
     docs = tmp_path / "Docs"
+    docs.mkdir()
     cfg = AppConfig(
         documents_root=docs,
         max_folder_depth=5,
@@ -108,3 +111,53 @@ def test_cli_rescan_doctor_json(capsys, tmp_path: Path):
         assert payload["folders"] == ["Bill"]
         assert payload["history_record_count"] == 7
         assert payload["findings"] == []
+
+
+@pytest.mark.parametrize(
+    "command", [["rescan"], ["rescan", "--doctor"], ["rescan", "--doctor", "--json"]]
+)
+def test_cli_rescan_reports_a_missing_documents_folder(
+    capsys, tmp_path: Path, command: list[str]
+):
+    cfg = AppConfig(documents_root=tmp_path / "usb_drive" / "Documents")
+    with (
+        patch("scansort.cli.config.load_config", return_value=cfg),
+        patch("scansort.cli.rescan.FolderMapper") as mock_mapper_cls,
+    ):
+        assert main_cli(command) == 1
+
+    mock_mapper_cls.assert_not_called()  # it would cache an empty folder list
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"Documents folder not found: {cfg.documents_root}" in captured.err
+
+
+@pytest.mark.parametrize("command", [["rescan"], ["rescan", "--doctor"]])
+def test_cli_rescan_reports_a_documents_folder_that_cannot_be_listed(
+    capsys, tmp_path: Path, command: list[str]
+):
+    """An empty result would look like an archive without problems."""
+    cfg = AppConfig(documents_root=tmp_path)
+    with (
+        patch("scansort.cli.config.load_config", return_value=cfg),
+        patch("scansort.cli.rescan.os.scandir", side_effect=PermissionError("denied")),
+    ):
+        assert main_cli(command) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Documents folder cannot be read: denied" in captured.err
+
+
+@pytest.mark.parametrize("error", [PermissionError("locked"), ValueError("escapes")])
+def test_cli_rescan_doctor_reports_that_it_could_not_check(
+    capsys, tmp_path: Path, error: Exception
+):
+    cfg = AppConfig(documents_root=tmp_path)
+    with (
+        patch("scansort.cli.config.load_config", return_value=cfg),
+        patch("scansort.cli.rescan.run_doctor", side_effect=error),
+    ):
+        assert main_cli(["rescan", "--doctor"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"Error during the folder check: {error}" in captured.err

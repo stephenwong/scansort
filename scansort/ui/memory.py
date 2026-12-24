@@ -7,6 +7,8 @@ from collections.abc import Callable
 from tkinter import messagebox, ttk
 
 from scansort.core.config import AppConfig, get_default_app_dir, load_config
+from scansort.core.constants import MEMORY_SEARCH_CANDIDATE_LIMIT
+from scansort.core.timeutil import format_sydney_minute
 from scansort.ui.singleton_window import SingletonToplevel
 
 logger = logging.getLogger(__name__)
@@ -50,18 +52,22 @@ class MemoryDialog(SingletonToplevel):
         on_changed: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(master)
-        self.title("ScanSort — Filing Memory")
-        self.resizable(True, True)
-        self.minsize(640, 400)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
         try:
-            self.app_config: AppConfig = config or load_config()
-        except ValueError:
-            self.app_config = AppConfig()
-        self.on_changed = on_changed
-        self._rows: list[dict] = []
-        self._build_ui()
-        self.refresh_examples()
+            self.title("ScanSort — Filing Memory")
+            self.resizable(True, True)
+            self.minsize(640, 400)
+            self.protocol("WM_DELETE_WINDOW", self.destroy)
+            try:
+                self.app_config: AppConfig = config or load_config()
+            except ValueError:
+                self.app_config = AppConfig()
+            self.on_changed = on_changed
+            self._rows: list[dict] = []
+            self._build_ui()
+            self.refresh_examples()
+        except BaseException:
+            self.destroy()
+            raise
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding="14 14 14 14")
@@ -91,6 +97,9 @@ class MemoryDialog(SingletonToplevel):
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.config(command=self.tree.yview)
 
+        self.list_note_var = tk.StringVar(self)
+        ttk.Label(container, textvariable=self.list_note_var).pack(anchor=tk.W)
+
         bar = ttk.Frame(container)
         bar.pack(fill=tk.X, pady=(6, 0))
         ttk.Button(bar, text="Forget Selected", command=self.forget_selected).pack(
@@ -116,6 +125,7 @@ class MemoryDialog(SingletonToplevel):
         for item in self.tree.get_children():
             self.tree.delete(item)
         self._rows = []
+        self.list_note_var.set("")
         try:
             from scansort.classification.memory import (
                 MemoryStore,
@@ -123,13 +133,20 @@ class MemoryDialog(SingletonToplevel):
             )
 
             store = MemoryStore(memory_db_path_for(get_default_app_dir()))
-            rows = store.list_examples(limit=200)
+            # The search considers the same rows, so nothing that can influence
+            # filing is out of reach here.
+            rows = store.list_examples(limit=MEMORY_SEARCH_CANDIDATE_LIMIT)
+            total = store.count()
         except Exception as e:  # noqa: BLE001 - dialog must never crash
             logger.warning("Could not load filing memory: %s", e)
             return
         self._rows = rows
+        if total > len(rows):
+            self.list_note_var.set(
+                f"Showing the newest {len(rows):,} of {total:,} examples."
+            )
         for index, row in enumerate(rows):
-            learned = str(row.get("timestamp", ""))[:16].replace("T", " ")
+            learned = format_sydney_minute(row.get("timestamp"))
             self.tree.insert(
                 "",
                 tk.END,
@@ -142,19 +159,19 @@ class MemoryDialog(SingletonToplevel):
                 ),
             )
 
-    def _selected_folder(self) -> str | None:
+    def _selected_sha(self) -> str | None:
         selection = self.tree.selection()
         if not selection:
             return None
         try:
-            return str(self._rows[int(selection[0])].get("folder", "") or "") or None
+            return str(self._rows[int(selection[0])].get("sha256", "") or "") or None
         except IndexError, ValueError:
             return None
 
     def forget_selected(self) -> None:
-        """Forget learned examples for the selected folder."""
-        folder = self._selected_folder()
-        if not folder:
+        """Forget the selected learned example."""
+        sha256 = self._selected_sha()
+        if not sha256:
             messagebox.showinfo(
                 "Filing Memory", "Select a learned example to forget.", parent=self
             )
@@ -165,18 +182,18 @@ class MemoryDialog(SingletonToplevel):
                 memory_db_path_for,
             )
 
-            removed = MemoryStore(
-                memory_db_path_for(get_default_app_dir())
-            ).forget_folder(folder)
+            removed = MemoryStore(memory_db_path_for(get_default_app_dir())).remove(
+                sha256, forget=True, raise_errors=True
+            )
         except Exception as e:  # noqa: BLE001 - best-effort with user feedback
             messagebox.showerror(
-                "Filing Memory", f"Could not forget folder: {e}", parent=self
+                "Filing Memory", f"Could not forget the example: {e}", parent=self
             )
             return
-        if removed == 0:
+        if not removed:
             messagebox.showinfo(
                 "Filing Memory",
-                f"No learned examples found for '{folder}'.",
+                "This example was already forgotten.",
                 parent=self,
             )
         self.refresh_examples()
@@ -197,7 +214,9 @@ class MemoryDialog(SingletonToplevel):
                 memory_db_path_for,
             )
 
-            removed = MemoryStore(memory_db_path_for(get_default_app_dir())).clear()
+            removed = MemoryStore(memory_db_path_for(get_default_app_dir())).clear(
+                raise_errors=True
+            )
         except Exception as e:  # noqa: BLE001 - best-effort with user feedback
             messagebox.showerror(
                 "Filing Memory", f"Could not clear memory: {e}", parent=self
@@ -211,6 +230,18 @@ class MemoryDialog(SingletonToplevel):
     def rebuild_from_history(self) -> None:
         """Rebuild filing memory from history and refresh the view."""
         try:
+            # Read again: Settings may have changed while this window was open.
+            config = load_config()
+        except ValueError:
+            config = self.app_config
+        if not config.rag_memory_enabled:
+            messagebox.showinfo(
+                "Filing Memory",
+                "Filing memory is turned off. Turn it on in Settings first.",
+                parent=self,
+            )
+            return
+        try:
             from scansort.classification.memory import (
                 memory_db_path_for,
                 memory_lock_path_for,
@@ -223,17 +254,24 @@ class MemoryDialog(SingletonToplevel):
                 memory_db_path_for(app_dir),
                 app_dir / HISTORY_JSONL_NAME,
                 memory_lock_path_for(app_dir),
+                review_folder=config.fallback_folder,
+                raise_errors=True,
             )
         except Exception as e:  # noqa: BLE001 - best-effort with user feedback
+            self.refresh_examples()
+            # A damaged store is cleared before its second attempt, which can fail too.
+            kept = "\n\nThe learned examples were kept." if self._rows else ""
             messagebox.showerror(
-                "Filing Memory", f"Could not rebuild memory: {e}", parent=self
+                "Filing Memory", f"Could not rebuild memory: {e}{kept}", parent=self
             )
             return
+        self.refresh_examples()
         if learned == 0:
             messagebox.showinfo(
                 "Filing Memory",
-                "No filing history to learn from yet.",
+                "No filing history was found. The learned examples were kept."
+                if self._rows
+                else "No filing history to learn from yet.",
                 parent=self,
             )
-        self.refresh_examples()
         self._notify_changed()

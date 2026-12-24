@@ -8,22 +8,66 @@ from collections.abc import Iterable
 from typing import Any
 
 from scansort.cli.args import CliArgs
-from scansort.cli.history import iter_history_records, safe_str
+from scansort.cli.history import (
+    configured_fallback_folder,
+    iter_history_records,
+    safe_str,
+)
 from scansort.core.config import get_default_app_dir
 from scansort.core.constants import (
     HISTORY_JSONL_NAME,
     REVIEW_NEEDED_DIR,
     STATUS_COLLISION_RENAMED,
+    STATUS_DISMISSED,
+    STATUS_DOCTOR_MERGED,
+    STATUS_DUPLICATE,
+    STATUS_FAILED,
     STATUS_OCR_BACKFILLED,
     STATUS_REVIEWED,
     STATUS_SUCCESS,
+    STATUS_UNDONE,
 )
-from scansort.logging.cost import calculate_gemini_cost
+from scansort.core.fs import is_review_folder
+from scansort.core.timeutil import format_sydney_minute
+from scansort.logging.cost import calculate_gemini_cost, is_retired_estimate
+
+# Rows that only record what later happened to a scan; an UNDONE row even repeats
+# the tokens and the cost of the filing.
+_NOT_A_SCAN = frozenset({STATUS_UNDONE, STATUS_DOCTOR_MERGED, STATUS_DISMISSED})
+
+# Rows about a document that was scanned earlier or never came through a scan.
+_NO_NEW_SCAN = frozenset({STATUS_REVIEWED, STATUS_OCR_BACKFILLED})
+
+_FILED = frozenset({STATUS_SUCCESS, STATUS_COLLISION_RENAMED})
 
 
-def _calculate_metrics(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """Compute aggregate statistics, token counts, and costs from audit records."""
+def _safe_int(value: Any) -> int:
+    """Return a token count as a whole number, 0 for a value that is none."""
+    try:
+        return int(value or 0)
+    except TypeError, ValueError, OverflowError:
+        return 0
+
+
+def _is_new_scan(status: str, row: dict[str, Any]) -> bool:
+    """Return whether *row* records a scan, not a later step of a known document."""
+    if status == STATUS_FAILED:  # also written by a failed OCR backfill
+        return not safe_str(row.get("summary")).startswith("OCR backfill failed")
+    if status == STATUS_DUPLICATE:  # only one declined in review names a type
+        return "document_type" not in row
+    return status not in _NO_NEW_SCAN
+
+
+def _calculate_metrics(
+    records: Iterable[dict[str, Any]], fallback_folder: str = REVIEW_NEEDED_DIR
+) -> dict[str, Any]:
+    """Compute aggregate statistics, token counts, and costs from audit records.
+
+    The success rate is the share of scans that were filed; a scan that waits in
+    the review folder (*fallback_folder*) is logged as ``SUCCESS`` too.
+    """
     total_scans = 0
+    success_count = 0
     status_counts: dict[str, int] = collections.defaultdict(int)
     folder_counts: dict[str, int] = collections.defaultdict(int)
     doc_type_counts: dict[str, int] = collections.defaultdict(int)
@@ -33,22 +77,23 @@ def _calculate_metrics(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     total_cost_usd = 0.0
 
     for r in records:
-        total_scans += 1
         status = safe_str(r.get("status"), "UNKNOWN").upper()
         status_counts[status] += 1
+        if status in _NOT_A_SCAN:
+            continue
 
-        folder = r.get("destination_folder")
-        if folder:
-            folder_lower = folder.lower()
-            review_lower = REVIEW_NEEDED_DIR.lower()
-            if folder_lower != review_lower and not folder_lower.startswith(
-                (f"{review_lower}/", f"{review_lower}\\")
-            ):
-                folder_counts[folder] += 1
+        folder = safe_str(r.get("destination_folder"))
+        in_review = is_review_folder(folder, fallback_folder)
+        if folder and not in_review and status != STATUS_OCR_BACKFILLED:
+            folder_counts[folder] += 1
 
-        doc_type = r.get("document_type")
-        if doc_type:
-            doc_type_counts[doc_type] += 1
+        if _is_new_scan(status, r):
+            total_scans += 1
+            if status in _FILED and not in_review:
+                success_count += 1
+            doc_type = safe_str(r.get("document_type"))
+            if doc_type:
+                doc_type_counts[doc_type] += 1
 
         # Token accumulation
         tokens_info = r.get("tokens")
@@ -57,16 +102,18 @@ def _calculate_metrics(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         cached_tok = 0
         thoughts_tok = 0
         if isinstance(tokens_info, dict):
-            p_tok = int(tokens_info.get("prompt", 0) or 0)
-            c_tok = int(tokens_info.get("candidates", 0) or 0)
-            cached_tok = int(tokens_info.get("cached", 0) or 0)
-            thoughts_tok = int(tokens_info.get("thoughts", 0) or 0)
+            p_tok = _safe_int(tokens_info.get("prompt"))
+            c_tok = _safe_int(tokens_info.get("candidates"))
+            cached_tok = _safe_int(tokens_info.get("cached"))
+            thoughts_tok = _safe_int(tokens_info.get("thoughts"))
             prompt_tokens += p_tok
             candidates_tokens += c_tok + thoughts_tok
 
         # Cost calculation
         cost_entry = r.get("estimated_cost_usd")
-        if isinstance(cost_entry, (int, float)):
+        if isinstance(cost_entry, (int, float)) and not is_retired_estimate(
+            cost_entry, p_tok, c_tok
+        ):
             total_cost_usd += float(cost_entry)
         elif p_tok or c_tok or thoughts_tok:
             model = str(r.get("gemini_model") or "")
@@ -78,18 +125,6 @@ def _calculate_metrics(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
                 thoughts_tokens=thoughts_tok,
             )
 
-    # Successful outcomes include direct filings, collision-renamed filings,
-    # manual reviews, and OCR backfills; counting only the first two deflated
-    # the rate whenever a maintenance/backfill run wrote audit records.
-    success_count = sum(
-        status_counts.get(status, 0)
-        for status in (
-            STATUS_SUCCESS,
-            STATUS_COLLISION_RENAMED,
-            STATUS_REVIEWED,
-            STATUS_OCR_BACKFILLED,
-        )
-    )
     success_rate = (
         round((success_count / total_scans * 100.0), 1) if total_scans > 0 else 0.0
     )
@@ -125,7 +160,9 @@ def _memory_overview() -> tuple[dict[str, Any], str]:
     app_dir = get_default_app_dir()
     try:
         summary = memory_summary(
-            memory_db_path_for(app_dir), app_dir / HISTORY_JSONL_NAME
+            memory_db_path_for(app_dir),
+            app_dir / HISTORY_JSONL_NAME,
+            configured_fallback_folder(),
         )
     except Exception:  # noqa: BLE001 - stats must never crash on memory
         summary = {
@@ -153,22 +190,25 @@ def _format_calibrated(calibrated: dict[str, Any]) -> str:
 
 def handle_stats(parsed: argparse.Namespace) -> int:
     """Handle 'stats' command to summarize filing activity, tokens, and estimated cost."""
+    args = CliArgs.from_namespace(parsed)
     app_dir = get_default_app_dir()
     history_file = app_dir / HISTORY_JSONL_NAME
 
     try:
-        metrics = _calculate_metrics(iter_history_records(history_file))
+        metrics = _calculate_metrics(
+            iter_history_records(history_file), safe_str(configured_fallback_folder())
+        )
     except OSError as e:
         print(f"Error reading history file: {e}", file=sys.stderr)
         return 1
-    if metrics["total_scans"] == 0:
+    if not metrics["status_counts"] and not args.json:
         print("No filing history found.")
         return 0
     memory, mem_status = _memory_overview()
     memory["status"] = mem_status
     metrics["memory"] = memory
 
-    if CliArgs.from_namespace(parsed).json:
+    if args.json:
         print(json.dumps(metrics, indent=2))
         return 0
 
@@ -209,9 +249,7 @@ def handle_stats(parsed: argparse.Namespace) -> int:
             print(
                 f"  Calibrated Folders: {_format_calibrated(memory.get('calibrated_folders', {}) or {})}"
             )
-            last = memory.get("last_learned") or "—"
-            if isinstance(last, str) and "T" in last:
-                last = last.replace("T", " ")[:16]
+            last = format_sydney_minute(memory.get("last_learned")) or "—"
             print(f"  Last Learned:     {last}")
     except Exception:  # noqa: BLE001 - memory must never crash stats
         pass

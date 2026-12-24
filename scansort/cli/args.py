@@ -27,7 +27,7 @@ class CliArgs:
     path: bool = False
     show: bool = False
     get: str | None = None
-    set: list[str] | None = None
+    set: list[list[str]] | None = None
     set_key: str | None = None
     watch_folder: Path | None = None
     documents_folder: Path | None = None

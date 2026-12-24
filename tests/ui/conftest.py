@@ -7,9 +7,21 @@ default so tests can run unattended; individual tests may still override a
 specific function with ``patch`` to assert behaviour.
 """
 
+import gc
 from unittest.mock import patch
 
 import pytest
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _free_closed_windows():
+    """Free the windows of a test module on the thread that created them.
+
+    The tray collects garbage on its task threads. There, each variable of such a
+    window would wait a second for a main loop that the tests do not run.
+    """
+    yield
+    gc.collect()
 
 
 @pytest.fixture(autouse=True)

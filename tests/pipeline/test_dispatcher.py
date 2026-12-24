@@ -6,8 +6,10 @@ from unittest.mock import patch
 import pytest
 
 from scansort.classification.models import DocumentClassification
+from scansort.core.config import AppConfig
 from scansort.pipeline.dispatcher import (
     dispatch_file,
+    filing_outcome,
     resolve_destination_dir,
     resolve_duplicates_dir,
 )
@@ -111,6 +113,12 @@ def test_resolve_destination_dir_review_symlink_escape_raises(tmp_path: Path):
     # Even the fallback must never resolve outside documents_root.
     with pytest.raises(ValueError, match="documents root"):
         resolve_destination_dir(docs_root, "")
+    with pytest.raises(ValueError, match="documents root"):
+        resolve_destination_dir(docs_root, "../Escaped")
+
+    # The other folders stay usable.
+    expected = docs_root.resolve() / "Utilities"
+    assert resolve_destination_dir(docs_root, "Utilities") == expected
 
 
 def test_resolve_duplicates_dir_duplicates_symlink_escape_raises(tmp_path: Path):
@@ -212,7 +220,8 @@ def test_dispatch_file_move_os_error_cleans_up_destination(tmp_path: Path):
         raise OSError("Cross-device link failure")
 
     with (
-        patch("shutil.move", side_effect=fake_move_fail),
+        patch("scansort.core.fs.os.replace", side_effect=OSError(18, "other drive")),
+        patch("scansort.core.fs._copy_complete", side_effect=fake_move_fail),
         pytest.raises(OSError, match="Cross-device"),
     ):
         dispatch_file(src, docs_root, meta)
@@ -240,7 +249,8 @@ def test_dispatch_file_cleanup_failure_does_not_mask_move_error(tmp_path: Path):
         raise PermissionError("locked by antivirus")
 
     with (
-        patch("shutil.move", side_effect=fake_move_fail),
+        patch("scansort.core.fs.os.replace", side_effect=OSError(18, "other drive")),
+        patch("scansort.core.fs._copy_complete", side_effect=fake_move_fail),
         patch.object(Path, "unlink", fake_unlink),
         pytest.raises(OSError, match="Cross-device"),
     ):
@@ -265,3 +275,53 @@ def test_dispatch_file_without_lock_logs_contract(tmp_path: Path, caplog):
         dispatch_file(src, docs_root, meta, lock_path=None)
 
     assert any("caller must hold" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("folder", "dry_run", "expected"),
+    [
+        ("Finances", False, "filed"),
+        ("To Review", False, "review"),
+        ("To Review/Blank_Scans", False, "review"),
+        ("To Review/Duplicates", False, "duplicate"),
+        ("Finances", True, "dry run"),
+    ],
+)
+def test_filing_outcome_names_what_happened(
+    tmp_path: Path, folder: str, dry_run: bool, expected: str
+):
+    config = AppConfig(
+        documents_root=tmp_path / "Documents",
+        watch_folder=tmp_path / "Scans",
+        fallback_folder="To Review",
+        dry_run=dry_run,
+    )
+    dest = config.documents_root / folder / "260901_Bill.pdf"
+    assert filing_outcome(config, dest) == expected
+
+
+@pytest.mark.parametrize(
+    ("linked", "folder", "expected"),
+    [
+        ("_Review_Needed", "Finances", "filed"),
+        ("_Review_Needed/Duplicates", "Finances", "filed"),
+        ("_Review_Needed/Duplicates", "_Review_Needed", "review"),
+    ],
+)
+def test_filing_outcome_when_a_review_folder_leads_out_of_documents(
+    tmp_path: Path, linked: str, folder: str, expected: str
+):
+    config = AppConfig(
+        documents_root=tmp_path / "Documents", watch_folder=tmp_path / "Scans"
+    )
+    outside = tmp_path / "Outside"
+    outside.mkdir()
+    link = config.documents_root / linked
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation not permitted in this environment")
+
+    dest = config.documents_root / folder / "260901_Bill.pdf"
+    assert filing_outcome(config, dest) == expected

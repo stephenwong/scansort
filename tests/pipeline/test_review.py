@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,17 +11,23 @@ import pytest
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PyPdfError
 
+from scansort.classification.memory import default_hint
+from scansort.classification.taxonomy import FolderMapper
 from scansort.core.config import AppConfig
 from scansort.core.constants import (
+    FOLDER_MAP_FILENAME,
     HISTORY_CSV_NAME,
     HISTORY_JSONL_NAME,
 )
+from scansort.document.converter import convert_to_pdf
+from scansort.pipeline.hasher import compute_file_sha256
 from scansort.pipeline.review import (
     ReviewItem,
     dismiss_review_item,
     file_reviewed_item,
     get_review_queue,
 )
+from scansort.pipeline.undo import undo_last_move
 
 
 def _create_dummy_pdf(path: Path, title: str = "Test") -> Path:
@@ -59,21 +66,27 @@ def test_get_review_queue_empty(tmp_path: Path):
 
 
 def test_get_review_queue_survives_corrupt_history_bytes(tmp_path: Path):
-    """Invalid UTF-8 in history.jsonl must degrade to no correlation, not crash."""
+    """Damaged lines must not hide what the other lines say about a document."""
     docs = tmp_path / "Documents"
     review_dir = docs / "_Review_Needed"
     review_dir.mkdir(parents=True)
     (review_dir / "doc.pdf").write_bytes(b"%PDF-1.4")
     history = tmp_path / "history.jsonl"
-    history.write_bytes(b'{"status": "SUCCESS"}\n\xff\n')
+    row = {
+        "status": "SUCCESS",
+        "document_type": "Invoice",
+        "new_filename": "doc.pdf",
+        "destination_folder": "_Review_Needed",
+        "destination_path": str(review_dir / "doc.pdf"),
+    }
+    history.write_bytes(b"\xff\n" + json.dumps(row).encode() + b"\n\xfe\n")
 
     items = get_review_queue(
         docs_root=docs,
         fallback_folder="_Review_Needed",
         history_path=history,
     )
-    assert len(items) == 1
-    assert items[0].filename == "doc.pdf"
+    assert [(i.filename, i.document_type) for i in items] == [("doc.pdf", "Invoice")]
 
 
 def test_get_review_queue_with_history_correlation(tmp_path: Path):
@@ -231,6 +244,47 @@ def test_file_reviewed_item_success(tmp_path: Path):
     assert entry["new_filename"] == "260815_Drummoyne_Dental_Clinic.pdf"
 
 
+@pytest.mark.parametrize(
+    ("on_disk", "typed"),
+    [
+        ("\u00a0Tax", "\u00a0Tax"),
+        ("\u00a0Tax", "Tax"),
+        ("Fu\u0308hrerschein", "F\u00fchrerschein"),
+        ("Health/Dental", "health/dental"),
+    ],
+)
+def test_file_reviewed_item_uses_the_existing_folder(
+    tmp_path: Path, on_disk: str, typed: str
+):
+    """Another spelling of an existing folder must not create a look-alike."""
+    docs = tmp_path / "Documents"
+    (docs / on_disk).mkdir(parents=True)
+    source = _create_dummy_pdf(docs / "_Review_Needed" / "scan.pdf")
+    app_dir = tmp_path / "app_data"
+    folders = {path for path in docs.rglob("*") if path.is_dir()}
+
+    dest = file_reviewed_item(
+        item=ReviewItem(
+            file_path=source,
+            filename=source.name,
+            file_size_bytes=source.stat().st_size,
+            modified_time=source.stat().st_mtime,
+            sha256="a" * 64,
+        ),
+        target_folder=typed,
+        document_date="260815",
+        description="Letter",
+        config=AppConfig(watch_folder=tmp_path / "Inbox", documents_root=docs),
+        hints_path=app_dir / "folder_hints.json",
+        history_jsonl=app_dir / HISTORY_JSONL_NAME,
+        history_csv=app_dir / HISTORY_CSV_NAME,
+        lock_path=app_dir / "operations.lock",
+    )
+
+    assert dest.parent == docs / on_disk
+    assert {path for path in docs.rglob("*") if path.is_dir()} == folders
+
+
 def test_file_reviewed_item_collision_resolution(tmp_path: Path):
     docs = tmp_path / "Documents"
     review_dir = docs / "_Review_Needed"
@@ -354,6 +408,7 @@ def test_file_reviewed_item_missing_source_raises(tmp_path: Path):
 
 
 def test_dismiss_review_item_already_missing(tmp_path: Path):
+    """Nothing was deleted, so nothing may be recorded as dismissed."""
     app_dir = tmp_path / "app_data"
     history_jsonl = app_dir / HISTORY_JSONL_NAME
     history_csv = app_dir / HISTORY_CSV_NAME
@@ -372,7 +427,7 @@ def test_dismiss_review_item_already_missing(tmp_path: Path):
         history_csv=history_csv,
         lock_path=lock_file,
     )
-    assert history_jsonl.exists()
+    assert not history_jsonl.exists()
 
 
 def test_get_review_queue_handles_malformed_history(tmp_path: Path):
@@ -610,7 +665,8 @@ def test_file_reviewed_item_move_failure_cleans_partial_destination(tmp_path: Pa
         raise OSError("interrupted copy")
 
     with (
-        patch("scansort.pipeline.review.shutil.move", side_effect=failing_move),
+        patch("scansort.core.fs.os.replace", side_effect=OSError(18, "other drive")),
+        patch("scansort.core.fs._copy_complete", side_effect=failing_move),
         pytest.raises(OSError),
     ):
         file_reviewed_item(
@@ -1028,7 +1084,8 @@ def test_file_reviewed_item_move_cleanup_failure_does_not_mask_error(tmp_path: P
         raise PermissionError("locked by antivirus")
 
     with (
-        patch("scansort.pipeline.review.shutil.move", side_effect=failing_move),
+        patch("scansort.core.fs.os.replace", side_effect=OSError(18, "other drive")),
+        patch("scansort.core.fs._copy_complete", side_effect=failing_move),
         patch.object(Path, "unlink", failing_unlink),
         pytest.raises(OSError, match="interrupted copy"),
     ):
@@ -1089,7 +1146,769 @@ def test_load_history_index_does_not_call_path_resolve(tmp_path: Path):
         "resolve",
         side_effect=AssertionError("_load_history_index must not call Path.resolve"),
     ):
-        path_map, name_map = _load_history_index(history)
+        path_map, name_map, _merged = _load_history_index(history)
 
     assert len(path_map) == 5
     assert len(name_map) == 5
+
+
+def test_file_reviewed_item_files_the_pdf_after_any_metadata_error(
+    tmp_path: Path, monkeypatch
+):
+    """The PDF libraries raise errors of any kind on damaged files."""
+    docs = tmp_path / "Documents"
+    source_pdf = _create_dummy_pdf(docs / "_Review_Needed" / "doc.pdf")
+    content = source_pdf.read_bytes()
+    app_dir = tmp_path / "app_data"
+
+    def _fail_metadata(**kwargs):
+        raise AttributeError("'NullObject' object has no attribute 'get'")
+
+    monkeypatch.setattr(
+        "scansort.pipeline.review.process_pdf_metadata_and_rotation", _fail_metadata
+    )
+
+    dest = file_reviewed_item(
+        item=ReviewItem(
+            file_path=source_pdf,
+            filename=source_pdf.name,
+            file_size_bytes=len(content),
+            modified_time=source_pdf.stat().st_mtime,
+        ),
+        target_folder="Health",
+        document_date="260901",
+        description="Doc",
+        config=AppConfig(documents_root=docs),
+        hints_path=app_dir / "folder_hints.json",
+        history_jsonl=app_dir / HISTORY_JSONL_NAME,
+        history_csv=app_dir / HISTORY_CSV_NAME,
+        lock_path=app_dir / "operations.lock",
+    )
+
+    assert dest.parent.name == "Health"
+    assert dest.read_bytes() == content
+    assert not source_pdf.exists()
+
+
+class _ReviewEnv:
+    """A documents root with a review folder, and an app folder with a history."""
+
+    def __init__(self, tmp_path: Path, **config) -> None:
+        self.docs = tmp_path / "Documents"
+        self.review_dir = self.docs / "_Review_Needed"
+        self.review_dir.mkdir(parents=True)
+        self.app_dir = tmp_path / "app_data"
+        self.app_dir.mkdir()
+        self.history = self.app_dir / HISTORY_JSONL_NAME
+        self.hints = self.app_dir / "folder_hints.json"
+        self.config = AppConfig(documents_root=self.docs, **config)
+        self.audit_paths = {
+            "history_jsonl": self.history,
+            "history_csv": self.app_dir / HISTORY_CSV_NAME,
+            "lock_path": self.app_dir / "operations.lock",
+        }
+
+    def log(self, path: Path, **row) -> None:
+        """Append a history row for the file at *path*."""
+        folder = path.parent.relative_to(self.docs).as_posix()
+        entry = {
+            "status": "SUCCESS",
+            "new_filename": path.name,
+            "destination_folder": folder,
+            "destination_path": str(path),
+            **row,
+        }
+        with open(self.history, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def rows(self) -> list[dict]:
+        if not self.history.exists():
+            return []
+        lines = self.history.read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in lines]
+
+    def queue(self) -> list[ReviewItem]:
+        return get_review_queue(
+            self.docs, self.config.fallback_folder, history_path=self.history
+        )
+
+    def file(self, item: ReviewItem, target_folder: str = "Health", **kwargs) -> Path:
+        kwargs = {"document_date": "260901", "description": "Letter", **kwargs}
+        return file_reviewed_item(
+            item=item,
+            target_folder=target_folder,
+            config=self.config,
+            hints_path=self.hints,
+            **self.audit_paths,
+            **kwargs,
+        )
+
+    def dismiss(self, item: ReviewItem) -> bool:
+        return dismiss_review_item(item, docs_root=self.docs, **self.audit_paths)
+
+    def undo(self) -> Path | None:
+        return undo_last_move(self.history, lock_path=self.audit_paths["lock_path"])
+
+
+@pytest.fixture
+def env(tmp_path: Path, monkeypatch) -> _ReviewEnv:
+    env = _ReviewEnv(tmp_path)
+    monkeypatch.setattr(
+        "scansort.pipeline.review.get_default_app_dir", lambda: env.app_dir
+    )
+    return env
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("action", ["file", "dismiss"])
+def test_document_that_replaced_the_listed_one_is_left_alone(env, action: str):
+    listed = _create_dummy_pdf(env.review_dir / "260901_Letter.pdf", title="Junk")
+    (item,) = env.queue()
+    listed.unlink()
+    _create_dummy_pdf(listed, title="Contract that nobody has seen yet")
+    newer = listed.read_bytes()
+
+    with pytest.raises(FileNotFoundError, match="no longer the document"):
+        getattr(env, action)(item)
+
+    assert listed.read_bytes() == newer
+    assert env.rows() == []
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        "Failed processing; routed to review folder.",
+        "OCR backfill failed; routed to review folder (Tesseract timed out).",
+        "Blank scan detected locally before classification.",
+    ],
+)
+def test_filing_keeps_the_subject_when_the_summary_is_a_status_notice(env, notice: str):
+    pdf = env.review_dir / "lease.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    writer.add_metadata({"/Subject": "Lease"})
+    writer.write(pdf)
+    env.log(pdf, status="FAILED", sha256="UNKNOWN", summary=notice)
+    learned: list[bool] = []
+
+    (item,) = env.queue()
+    dest = env.file(item, on_indexed=learned.append)
+
+    assert PdfReader(dest).metadata.subject == "Lease"
+    assert learned == [False]
+
+
+@pytest.mark.parametrize(
+    "typed", ["01/09/2026", "01/09/26", "2026-9-1", "1 Sep 2026", "260931"]
+)
+def test_unclear_review_date_is_refused(env, typed: str):
+    pdf = _create_dummy_pdf(env.review_dir / "scan.pdf")
+    (item,) = env.queue()
+
+    with pytest.raises(ValueError, match="is not a valid date. Enter it as YYMMDD"):
+        env.file(item, document_date=typed)
+
+    assert pdf.exists()
+    assert env.rows() == []
+
+
+@pytest.mark.parametrize(
+    "typed",
+    ["2026-09-01", "2026/09/01", "20260901", "\uff12\uff16\uff10\uff19\uff10\uff11"],
+)
+def test_year_first_review_dates_are_accepted(env, typed: str):
+    _create_dummy_pdf(env.review_dir / "scan.pdf")
+    (item,) = env.queue()
+    assert env.file(item, document_date=typed).name == "260901_Letter.pdf"
+
+
+def test_retry_after_failed_move_records_the_digest_of_the_original_scan(env):
+    pdf = _create_dummy_pdf(env.review_dir / "scan.pdf")
+    env.log(pdf, status="FAILED", sha256="UNKNOWN")
+    original = _digest(pdf)
+    (item,) = env.queue()
+
+    with (
+        patch(
+            "scansort.pipeline.review.move_into", side_effect=PermissionError("in use")
+        ),
+        pytest.raises(PermissionError),
+    ):
+        env.file(item)
+    assert _digest(pdf) != original  # the metadata is already written
+    env.file(item)
+
+    assert env.rows()[-1]["status"] == "REVIEWED"
+    assert env.rows()[-1]["sha256"] == original
+
+
+def test_file_with_the_name_of_an_older_duplicate_is_judged_by_its_own_content(env):
+    filed = _create_dummy_pdf(env.docs / "Health" / "260801_Invoice.pdf", title="Old")
+    env.log(filed, sha256=_digest(filed), summary="Dentist invoice")
+    parked = env.review_dir / "Duplicates" / "scan0001.pdf"
+    env.log(
+        parked, status="DUPLICATE", sha256=_digest(filed), summary="Dentist invoice"
+    )
+    new = _create_dummy_pdf(env.review_dir / "scan0001.pdf", title="Car insurance")
+    digest = _digest(new)
+    questions: list[dict] = []
+
+    (item,) = env.queue()
+    assert (item.sha256, item.summary) == ("", "")
+    env.file(item, on_duplicate=lambda row: bool(questions.append(row)))
+
+    assert questions == []
+    assert env.rows()[-1]["status"] == "REVIEWED"
+    assert env.rows()[-1]["sha256"] == digest
+
+
+def test_review_context_survives_a_moved_documents_folder(env, tmp_path: Path):
+    """Only the place below the documents root still matches the history row."""
+    pdf = _create_dummy_pdf(env.review_dir / "260901_Letter.pdf")
+    env.log(pdf, sha256="a" * 64, summary="Vet invoice", suggested_folder="Pets")
+    env.log(env.docs / "Archive" / pdf.name, summary="Another letter")
+    moved = env.docs.rename(tmp_path / "Moved")
+
+    (item,) = get_review_queue(moved, history_path=env.history)
+
+    assert (item.summary, item.suggested_folder) == ("Vet invoice", "Pets")
+    assert item.sha256 == ""  # the row does not prove that it is the same file
+
+
+def test_merged_document_in_review_does_not_show_the_merge_note(env):
+    original = env.docs / "Dentists" / "260901_Invoice.pdf"
+    merged = env.docs / "Dental" / "260901_Invoice.pdf"
+    env.log(original, sha256="a" * 64, summary="Crown", document_type="Invoice")
+    env.log(
+        merged,
+        status="DOCTOR_MERGED",
+        sha256="UNKNOWN",
+        summary="Taxonomy Doctor merged from 'Dentists'",
+    )
+    pdf = env.review_dir / merged.name
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    writer.add_metadata({"/Subject": "Crown"})
+    writer.write(pdf)
+
+    (item,) = env.queue()
+    dest = env.file(item)
+
+    assert item.summary == ""
+    assert PdfReader(dest).metadata.subject == "Crown"
+    assert env.rows()[-1]["summary"] == ""
+
+
+def test_filing_uses_the_folder_name_on_disk_and_keeps_its_hints(env):
+    (env.docs / "Finances" / "ATO").mkdir(parents=True)
+    env.hints.write_text('{"Finances/ATO": ["payg"]}', encoding="utf-8")
+    _create_dummy_pdf(env.review_dir / "scan.pdf")
+    (item,) = env.queue()
+
+    dest = env.file(item, "finances/ato", keyword_hint="notice of assessment")
+
+    assert dest.parent == env.docs / "Finances" / "ATO"
+    assert sorted(p.name for p in env.docs.iterdir()) == ["Finances", "_Review_Needed"]
+    assert env.rows()[-1]["destination_folder"] == "Finances/ATO"
+    assert json.loads(env.hints.read_text(encoding="utf-8-sig")) == {
+        "Finances/ATO": ["payg", "notice of assessment"]
+    }
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"suggested_folder": "_Review_Needed"},
+        {"suggested_folder": "_Review_Needed/Blank_Scans"},
+        {"suggested_folder": "to review"},
+        {
+            "routing_rationale": "Confidence 0.40 below 0.70 threshold "
+            "(suggested '_Review_Needed') -> routed to _Review_Needed."
+        },
+    ],
+)
+def test_review_folder_is_never_suggested(tmp_path: Path, row: dict):
+    env = _ReviewEnv(tmp_path, fallback_folder="To Review")
+    pdf = _create_dummy_pdf(env.docs / "To Review" / "260901_Newsletter.pdf")
+    env.log(pdf, summary="Community newsletter", **row)
+
+    (item,) = env.queue()
+
+    assert item.summary == "Community newsletter"
+    assert item.suggested_folder == ""
+
+
+@pytest.mark.parametrize("target", ["_review_needed", "_Review_Needed/Blank_Scans"])
+def test_filing_into_the_review_folder_is_refused(env, target: str):
+    pdf = _create_dummy_pdf(env.review_dir / "scan.pdf")
+    (item,) = env.queue()
+
+    with pytest.raises(ValueError, match="belongs to the review folder"):
+        env.file(item, target)
+
+    assert pdf.exists()
+    assert env.rows() == []
+
+
+@pytest.mark.parametrize("target", ["Photos", "."])
+def test_filing_into_an_unusable_folder_is_refused(env, tmp_path: Path, target: str):
+    """The dispatcher would put the document back into the review folder instead."""
+    (tmp_path / "Elsewhere").mkdir()
+    try:
+        (env.docs / "Photos").symlink_to(tmp_path / "Elsewhere")
+    except OSError:
+        pytest.skip("symlink creation not permitted on this platform")
+    pdf = _create_dummy_pdf(env.review_dir / "scan.pdf")
+    before = pdf.read_bytes()
+    (item,) = env.queue()
+
+    with pytest.raises(ValueError, match="not a folder inside the documents root"):
+        env.file(item, target, keyword_hint="holiday")
+
+    assert pdf.read_bytes() == before
+    assert [p.name for p in env.app_dir.iterdir()] == []
+
+
+def test_new_folder_from_review_is_known_to_the_running_classifier(env):
+    (env.docs / "Medical").mkdir()
+    mapper = FolderMapper(
+        env.docs,
+        cache_path=env.app_dir / FOLDER_MAP_FILENAME,
+        max_depth=env.config.max_folder_depth,
+    )
+    assert mapper.get_taxonomy() == ["Medical"]
+    # A minute later, long before the list is read again by itself.
+    a_minute_ago = mapper.cache_path.stat().st_mtime - 60
+    os.utime(mapper.cache_path, (a_minute_ago, a_minute_ago))
+    mapper.get_taxonomy()
+    _create_dummy_pdf(env.review_dir / "scan.pdf")
+    (item,) = env.queue()
+
+    env.file(item, "Pets/Vet")
+
+    assert mapper.get_taxonomy() == ["Medical", "Pets", "Pets/Vet"]
+
+
+def test_review_title_leaves_out_the_collision_counter_only(env):
+    names = ["260901_Tax_Bill", "260901_Tax_Bill_1", "260901_Form_26"]
+    names += ["260901_Power_Bill_2", "20260901_Invoice", "12345678_Invoice"]
+    for name in names:
+        _create_dummy_pdf(env.review_dir / f"{name}.pdf")
+    env.log(env.review_dir / "260901_Power_Bill.pdf")  # filed in the meantime
+
+    offered = {
+        Path(i.filename).stem: (i.document_date, i.description) for i in env.queue()
+    }
+
+    today = offered["12345678_Invoice"][0]
+    assert offered == {
+        "260901_Tax_Bill": ("260901", "Tax_Bill"),
+        "260901_Tax_Bill_1": ("260901", "Tax_Bill"),
+        "260901_Form_26": ("260901", "Form_26"),
+        "260901_Power_Bill_2": ("260901", "Power_Bill"),
+        "20260901_Invoice": ("260901", "Invoice"),
+        "12345678_Invoice": (today, "12345678_Invoice"),
+    }
+
+
+def test_dismissing_a_document_that_was_moved_away_records_nothing(env):
+    pdf = _create_dummy_pdf(env.review_dir / "260901_Letter.pdf")
+    env.log(pdf, sha256=_digest(pdf), summary="Letter")
+    (item,) = env.queue()
+    moved = pdf.rename(env.docs / pdf.name)
+
+    assert env.dismiss(item) is False
+
+    assert moved.exists()
+    assert [row["status"] for row in env.rows()] == ["SUCCESS"]
+    moved.rename(pdf)
+    questions: list[dict] = []
+    (item,) = env.queue()
+    env.file(item, on_duplicate=lambda row: bool(questions.append(row)))
+    assert questions == []
+
+
+def test_review_queue_leaves_out_duplicates_below_a_linked_documents_folder(
+    env, tmp_path: Path
+):
+    _create_dummy_pdf(env.review_dir / "Duplicates" / "again.pdf")
+    _create_dummy_pdf(env.review_dir / "scan.pdf")
+    link = tmp_path / "Linked"
+    try:
+        link.symlink_to(env.docs)
+    except OSError:
+        pytest.skip("symlink creation not permitted on this platform")
+
+    assert [i.filename for i in get_review_queue(link)] == ["scan.pdf"]
+
+
+@pytest.mark.parametrize("fallback", [".", "./."])
+def test_review_queue_for_the_documents_root_lists_only_unfiled_scans(
+    env, fallback: str
+):
+    _create_dummy_pdf(env.docs / "Finances" / "260901_Bank_Statement.pdf")
+    _create_dummy_pdf(env.review_dir / "scan.pdf")
+
+    items = get_review_queue(env.docs, fallback, history_path=env.history)
+
+    assert [i.filename for i in items] == ["scan.pdf"]
+
+
+def test_hint_that_is_not_valid_utf8_does_not_fail_the_filing(env):
+    _create_dummy_pdf(env.review_dir / "scan.pdf")
+    (item,) = env.queue()
+
+    dest = env.file(item, keyword_hint="re\udce7u")
+
+    assert dest.exists()
+    assert [row["status"] for row in env.rows()] == ["REVIEWED"]
+    assert not env.hints.exists()
+
+
+@pytest.mark.parametrize("vanished", [False, True])
+def test_folder_is_not_created_when_nothing_is_filed_in_it(env, vanished: bool):
+    filed = _create_dummy_pdf(env.docs / "Health" / "260801_Invoice.pdf")
+    env.log(filed, sha256=_digest(filed))
+    pdf = env.review_dir / "again.pdf"
+    pdf.write_bytes(filed.read_bytes())
+    (item,) = env.queue()
+
+    if vanished:
+        item.sha256 = "a" * 64
+        pdf.unlink()
+        with pytest.raises(FileNotFoundError):
+            env.file(item, "Brand New/Folder")
+    else:
+        dest = env.file(item, "Brand New/Folder", on_duplicate=lambda _row: False)
+        assert dest.parent == env.review_dir / "Duplicates"
+
+    assert not (env.docs / "Brand New").exists()
+
+
+def test_filed_image_counts_as_filed_when_the_original_cannot_be_deleted(
+    env, sample_jpeg_bytes: bytes
+):
+    image = env.review_dir / "scan.jpg"
+    image.write_bytes(sample_jpeg_bytes)
+    (item,) = env.queue()
+    unlink = Path.unlink
+
+    def locked_unlink(self, missing_ok=False):
+        if self == image:
+            raise PermissionError("open in a viewer")
+        unlink(self, missing_ok=missing_ok)
+
+    with patch.object(Path, "unlink", locked_unlink):
+        dest = env.file(item)
+
+    assert dest == env.docs / "Health" / "260901_Letter.pdf"
+    assert dest.exists()
+    assert [row["status"] for row in env.rows()] == ["REVIEWED"]
+
+
+def test_write_protected_original_image_is_deleted_after_filing(
+    env, sample_jpeg_bytes: bytes
+):
+    image = env.review_dir / "scan.jpg"
+    image.write_bytes(sample_jpeg_bytes)
+    image.chmod(stat.S_IREAD)
+    (item,) = env.queue()
+    unlink = Path.unlink
+
+    def windows_unlink(self, missing_ok=False):
+        if self.exists() and not self.stat().st_mode & stat.S_IWRITE:
+            raise PermissionError("Access is denied")
+        unlink(self, missing_ok=missing_ok)
+
+    with patch.object(Path, "unlink", windows_unlink):
+        env.file(item)
+
+    assert env.queue() == []
+
+
+def test_review_queue_is_empty_while_the_network_drive_is_offline(tmp_path: Path):
+    """Windows raises for some network errors when a path is resolved."""
+    offline = OSError(1231, "The network location cannot be reached")
+    with patch.object(Path, "resolve", side_effect=offline):
+        assert get_review_queue(tmp_path / "Offline") == []
+
+
+@pytest.mark.parametrize("folder", ["Tax", "\u00a0Tax"])
+def test_suggested_folder_with_an_invisible_blank_is_used_exactly(env, folder: str):
+    """Two folders can differ only in a blank that nobody sees."""
+    for name in ("Tax", "\u00a0Tax"):
+        (env.docs / name).mkdir()
+    env.log(
+        _create_dummy_pdf(env.review_dir / "260901_Letter.pdf"), suggested_folder=folder
+    )
+    (item,) = env.queue()
+    assert item.suggested_folder == folder
+
+    dest = env.file(item, item.suggested_folder)
+    assert dest.parent.name == folder
+    assert env.rows()[-1]["destination_folder"] == folder
+
+
+def test_filing_is_refused_in_dry_run_mode(env):
+    pdf = _create_dummy_pdf(env.review_dir / "260901_Letter.pdf")
+    before = pdf.read_bytes()
+    env.config = env.config.model_copy(update={"dry_run": True})
+    (item,) = env.queue()
+
+    with pytest.raises(ValueError, match="Dry-Run Mode is on. No files were changed"):
+        env.file(item, "Health")
+
+    assert pdf.read_bytes() == before
+    assert not (env.docs / "Health").exists()
+    assert env.rows() == []
+
+
+def test_finished_filing_is_recorded_although_the_filed_pdf_cannot_be_read(env):
+    """A virus scanner opens a new file at the very moment it appears."""
+    _create_dummy_pdf(env.review_dir / "260901_Letter.pdf")
+    (item,) = env.queue()
+    real_digest = compute_file_sha256
+
+    def refuse_filed(path, *args):
+        if path.parent == env.docs / "Health":
+            raise PermissionError("in use by another program")
+        return real_digest(path, *args)
+
+    with patch("scansort.pipeline.review.compute_file_sha256", refuse_filed):
+        dest = env.file(item)
+
+    (row,) = env.rows()
+    assert row["destination_path"] == str(dest)
+    assert row["filed_sha256"] == _digest(dest)
+
+
+def test_no_working_copy_stays_when_an_image_cannot_be_filed(
+    env, sample_jpeg_bytes: bytes
+):
+    image = env.review_dir / "payslip.jpg"
+    image.write_bytes(sample_jpeg_bytes)
+    (env.docs / "Work").write_text("a file, not a folder")
+    (item,) = env.queue()
+
+    with pytest.raises(OSError):
+        env.file(item, "Work/Payslips")
+
+    assert list((env.app_dir / "tmp").iterdir()) == []
+    assert image.read_bytes() == sample_jpeg_bytes
+
+
+def test_image_with_a_very_long_name_is_filed_as_pdf(env, sample_jpeg_bytes: bytes):
+    image = env.review_dir / ("x" * 120 + ".jpg")
+    image.write_bytes(sample_jpeg_bytes)
+    (item,) = env.queue()
+    staged: list[str] = []
+
+    def convert(source, output_path):
+        staged.append(output_path.name)
+        return convert_to_pdf(source, output_path=output_path)
+
+    with patch("scansort.pipeline.review.convert_to_pdf", convert):
+        assert env.file(item).suffix == ".pdf"
+    assert len(staged[0]) <= 60
+
+
+def test_filing_never_overwrites_a_file_that_appears_meanwhile(env):
+    """Another computer files into the same shared folder and has no common lock."""
+    _create_dummy_pdf(env.review_dir / "260901_Letter.pdf")
+    (item,) = env.queue()
+    other = env.docs / "Health" / "260901_Letter.pdf"
+
+    def other_computer_files(**_kwargs):
+        other.parent.mkdir()
+        other.write_bytes(b"document of the other computer")
+
+    with patch(
+        "scansort.pipeline.review.process_pdf_metadata_and_rotation",
+        side_effect=other_computer_files,
+    ):
+        dest = env.file(item)
+
+    assert dest.name == "260901_Letter_1.pdf"
+    assert other.read_bytes() == b"document of the other computer"
+
+
+@pytest.mark.parametrize("second_document", ["dismissed", "failed", "undone"])
+def test_undone_document_keeps_its_own_context_when_its_old_path_was_reused(
+    env, tmp_path: Path, second_document: str
+):
+    path = env.review_dir / "260901_Letter.pdf"
+    digests = {}
+    for title, folder in (("Dentist invoice", "Health"), ("Car insurance", "Cars")):
+        digests[title] = _digest(_create_dummy_pdf(path, title))
+        env.log(
+            path,
+            original_path=str(tmp_path / "Inbox" / f"{title}.pdf"),
+            sha256=digests[title],
+            summary=title,
+            suggested_folder=folder,
+        )
+        if title == "Dentist invoice":
+            env.file(env.queue()[0], "Work")
+    if second_document == "failed":
+        env.log(path, status="FAILED", sha256="UNKNOWN", summary="Failed processing")
+    if second_document != "undone":
+        env.dismiss(env.queue()[0])
+    else:
+        assert env.undo().parent == tmp_path / "Inbox"
+
+    assert env.undo() == path
+
+    (item,) = env.queue()
+    assert (item.summary, item.suggested_folder, item.sha256) == (
+        "Dentist invoice",
+        "Health",
+        digests["Dentist invoice"],
+    )
+
+
+def test_undone_document_does_not_change_the_context_of_one_that_has_its_old_path(env):
+    path = env.review_dir / "scan.pdf"
+    _create_dummy_pdf(path, "one")
+    env.log(path, status="FAILED", sha256="UNKNOWN", summary="First error")
+    env.file(env.queue()[0], "Work")
+    _create_dummy_pdf(path, "two")
+    env.log(path, status="FAILED", sha256="UNKNOWN", summary="Second error")
+
+    assert env.undo() == env.review_dir / "scan_1.pdf"
+
+    assert {item.filename: item.summary for item in env.queue()} == {
+        "scan.pdf": "Second error",
+        "scan_1.pdf": "First error",
+    }
+
+
+def test_undone_document_keeps_the_confidence_and_the_reasons(env):
+    """The filing row does not repeat them; the older row of the path has them."""
+    path = _create_dummy_pdf(env.review_dir / "260901_Letter.pdf")
+    env.log(path, sha256=_digest(path), confidence=0.4, folder_reasoning="No logo")
+    env.file(env.queue()[0], "Work")
+
+    assert env.undo() == path
+
+    (item,) = env.queue()
+    assert (item.confidence, item.folder_reasoning) == (0.4, "No logo")
+
+
+@pytest.mark.parametrize("case", ["pdf", "image", "name reused", "name taken"])
+def test_undone_failed_scan_is_still_a_failed_one(env, sample_jpeg_bytes, case):
+    """Its title is the name of the scan file and must not become a keyword hint."""
+    failed = {"status": "FAILED", "sha256": "UNKNOWN", "summary": "Failed processing"}
+    is_image = case in ("image", "name reused")
+    path = env.review_dir / ("scan0042.jpg" if is_image else "scan0042.pdf")
+    if case == "name reused":  # an earlier scan with the same name went the same way
+        path.write_bytes(sample_jpeg_bytes + b"earlier")
+        env.log(path, **failed)
+        env.file(env.queue()[0], "Work")
+        env.undo()
+        env.file(env.queue()[0], "Work")
+    if is_image:
+        path.write_bytes(sample_jpeg_bytes)
+    else:
+        _create_dummy_pdf(path)
+    digest = _digest(path)
+    env.log(path, **failed)
+    env.file(env.queue()[0], "Work")
+    if case == "name taken":
+        env.log(_create_dummy_pdf(path, "another"), **failed)
+
+    restored = env.undo()
+
+    (item,) = [i for i in env.queue() if i.file_path == restored]
+    # The filing has rewritten the PDF, so only the history still knows the digest.
+    assert (item.status, item.sha256) == ("FAILED", digest)
+    assert default_hint(item.description, item.summary, status=item.status) == ""
+
+
+@pytest.mark.parametrize("known_content", [False, True])
+def test_filing_a_link_files_a_copy_and_removes_only_the_link(env, known_content: bool):
+    """A PDF that the metadata step cannot rewrite is still the link at the move."""
+    original = env.docs / "Contracts" / "lease.pdf"
+    original.parent.mkdir()
+    original.write_bytes(b"%PDF-1.4 damaged")
+    if known_content:
+        filed = env.docs / "Contracts" / "260801_Lease.pdf"
+        filed.write_bytes(original.read_bytes())
+        env.log(filed, sha256=_digest(filed))
+    link = env.review_dir / "260901_Lease.pdf"
+    try:
+        link.symlink_to(Path("..") / "Contracts" / "lease.pdf")
+    except OSError:
+        pytest.skip("symlink creation not permitted on this platform")
+    (item,) = env.queue()
+
+    dest = env.file(item, "Archive/Leases", on_duplicate=lambda _row: False)
+
+    folder = "_Review_Needed/Duplicates" if known_content else "Archive/Leases"
+    assert dest.parent == env.docs / folder
+    assert not dest.is_symlink()
+    assert dest.read_bytes() == original.read_bytes()
+    assert not link.is_symlink()
+
+
+def test_write_protected_scan_can_be_dismissed(env):
+    pdf = _create_dummy_pdf(env.review_dir / "junk.pdf")
+    pdf.chmod(stat.S_IREAD)
+    (item,) = env.queue()
+    unlink = Path.unlink
+
+    def windows_unlink(self, missing_ok=False):
+        if self.exists() and not self.stat().st_mode & stat.S_IWRITE:
+            raise PermissionError("Access is denied")
+        unlink(self, missing_ok=missing_ok)
+
+    with patch.object(Path, "unlink", windows_unlink):
+        env.dismiss(item)
+
+    assert not pdf.exists()
+    assert [row["status"] for row in env.rows()] == ["DISMISSED"]
+
+
+def test_filing_into_a_folder_that_is_never_listed_does_not_scan_documents(env):
+    deep = "A/B/C/D/E"
+    assert env.config.max_folder_depth < 5
+    (env.docs / deep).mkdir(parents=True)
+    _create_dummy_pdf(env.review_dir / "scan.pdf")
+    (item,) = env.queue()
+
+    with patch("scansort.pipeline.review.FolderMapper") as mapper:
+        env.file(item, deep)
+
+    mapper.assert_not_called()
+
+
+@pytest.mark.parametrize("protection", ["none", "restricted", "restricted and signed"])
+def test_filing_tells_when_it_removes_copy_and_print_restrictions(
+    env, caplog, protection: str
+):
+    source = env.review_dir / "260901_Statement.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    if protection != "none":
+        writer.encrypt(user_password="", owner_password="owner")
+    writer.write(source)
+    if protection == "restricted and signed":
+        with source.open("ab") as f:
+            f.write(b"\n% /ByteRange [0 1 2 3]\n")
+    (item,) = env.queue()
+
+    # The first attempt already rewrites the PDF.
+    with (
+        patch("scansort.pipeline.review.move_into", side_effect=OSError("disk full")),
+        pytest.raises(OSError),
+    ):
+        env.file(item)
+    filed = env.file(item)
+
+    removed = protection == "restricted"
+    assert PdfReader(filed).is_encrypted is (protection == "restricted and signed")
+    assert item.unlocked is removed
+    assert caplog.text.count("Copy and print restrictions removed") == removed

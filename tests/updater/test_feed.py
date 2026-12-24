@@ -134,6 +134,29 @@ def test_fetch_latest_release_parses_payload():
     assert "github+json" in headers["accept"]
 
 
+def test_fetch_latest_release_uses_the_current_proxy_settings(monkeypatch):
+    import os
+    import socket
+
+    dialled: list[tuple[str, int]] = []
+
+    def refuse(address, *args, **kwargs):
+        dialled.append(address)
+        raise OSError("refused")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+
+    for proxy in ("first.example", "second.example"):
+        monkeypatch.setenv("https_proxy", f"http://{proxy}:8080")
+        with pytest.raises(UpdateError):
+            fetch_latest_release()
+
+    assert dialled == [("first.example", 8080), ("second.example", 8080)]
+
+
 def test_fetch_latest_release_failures_raise_update_error():
     def broken_opener(request, timeout=None):
         raise OSError("connection reset")
@@ -323,3 +346,19 @@ def test_check_for_updates_error(tmp_path: Path):
         rel, err = check_for_updates(tmp_path)
         assert rel is None
         assert err == "Network down"
+
+
+def test_check_for_updates_offers_a_version_that_was_installed_before(tmp_path: Path):
+    """After going back to an older build the newer one is available again."""
+    from scansort.updater.feed import check_for_updates
+    from scansort.updater.state import record_applied_update
+
+    record_applied_update(tmp_path / "update_state.json", NEXT_VERSION)
+
+    release, error = check_for_updates(
+        tmp_path, fetch_fn=lambda: _payload(tag=NEXT_TAG)
+    )
+
+    assert error is None
+    assert release is not None
+    assert release.version == NEXT_VERSION

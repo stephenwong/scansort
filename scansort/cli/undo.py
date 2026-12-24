@@ -6,7 +6,8 @@ import sys
 from scansort.cli.args import CliArgs
 from scansort.cli.config import _load_config_or_exit
 from scansort.core.config import get_default_app_dir
-from scansort.pipeline.undo import run_undo, undo_last_move
+from scansort.core.constants import HISTORY_JSONL_NAME
+from scansort.pipeline.undo import dry_run_message, run_undo, undo_last_move
 
 
 def handle_undo(parsed: argparse.Namespace) -> int:
@@ -15,10 +16,14 @@ def handle_undo(parsed: argparse.Namespace) -> int:
     cfg = _load_config_or_exit()
     if cfg is None:
         return 1
-    if args.dry_run or cfg.dry_run:
-        print("Dry-run mode: would reverse the last move. No files were changed.")
-        return 0
     app_dir = get_default_app_dir()
+    if args.dry_run or cfg.dry_run:
+        try:
+            print(dry_run_message(app_dir / HISTORY_JSONL_NAME))
+        except OSError as e:
+            print(f"Error reading history file: {e}", file=sys.stderr)
+            return 1
+        return 0
     result = run_undo(cfg, undo_fn=undo_last_move, app_dir=app_dir)
     if result.success or result.no_action:
         print(result.message)

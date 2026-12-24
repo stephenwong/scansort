@@ -7,10 +7,14 @@ from scansort.platform.notifications import (
     MAX_REASON_CHARS,
     file_filed_message,
     filing_failed_message,
+    folder_unavailable_message,
     notify_file_filed,
     notify_filing_failed,
     notify_scan_stranded,
+    ocr_failed_message,
+    ocr_skipped_message,
     scan_stranded_message,
+    set_aside_text,
 )
 
 
@@ -68,6 +72,15 @@ def test_filing_failed_message_collapses_whitespace_and_redacts_secrets():
     assert "\n\n" not in body
 
 
+def test_filing_failed_message_redacts_a_key_in_the_current_format():
+    secret = "AQ." + "a" * 50
+    _, body = filing_failed_message(
+        "scan.pdf", "_Review_Needed", f"API key not valid: {secret}"
+    )
+    assert "aaaa" not in body
+    assert "[REDACTED_GEMINI_KEY]" in body
+
+
 def test_filing_failed_message_truncates_long_reasons():
     _, body = filing_failed_message(
         "scan001.pdf", "_Review_Needed", "x" * (MAX_REASON_CHARS * 2)
@@ -91,7 +104,7 @@ def test_scan_stranded_message_exact_wording():
     assert title == "ScanSort"
     assert body == (
         "Attention needed: scan001.pdf could not be processed or moved to _Review_Needed.\n"
-        "Please check your drop folder."
+        "The file is still in its original folder."
     )
 
 
@@ -148,7 +161,7 @@ def test_notify_scan_stranded_dispatches_built_message():
     mock_toast.assert_called_once_with(
         "ScanSort",
         "Attention needed: a.pdf could not be processed or moved to _Review_Needed.\n"
-        "Please check your drop folder.",
+        "The file is still in its original folder.",
         folder_path=folder_path,
         log_path=log_path,
     )
@@ -173,5 +186,46 @@ def test_memory_learned_message_exact_wording():
     assert title == "ScanSort"
     assert body == (
         "Learned from 412 past filings to improve sorting. "
-        "Local only — nothing leaves this computer."
+        "Short summaries of similar filings go to Gemini with new scans."
+    )
+
+
+def test_folder_unavailable_message_exact_wording():
+    reason = "[Errno 2] No such file\nor directory: 'Z:/Scans'"
+    assert folder_unavailable_message(reason, waiting=True) == (
+        "ScanSort",
+        "A folder is not available. Waiting for it.\n"
+        "Reason: [Errno 2] No such file or directory: 'Z:/Scans'",
+    )
+    assert folder_unavailable_message("Share is offline", waiting=False) == (
+        "ScanSort",
+        "A folder is not available. ScanSort was not started.\n"
+        "Reason: Share is offline",
+    )
+
+
+def test_ocr_messages_exact_wording():
+    assert ocr_failed_message("NDA.pdf", "PDF NDA.pdf is\npassword protected.") == (
+        "ScanSort",
+        "Could not make NDA.pdf searchable. The file was not moved.\n"
+        "Reason: PDF NDA.pdf is password protected.",
+    )
+    assert ocr_skipped_message("scan.pdf", "_Review_Needed") == (
+        "ScanSort",
+        "Skipped: scan.pdf is waiting in _Review_Needed. "
+        "File it first with 'scansort review'.",
+    )
+
+
+def test_messages_omit_the_reason_line_of_an_error_without_text():
+    _, body = folder_unavailable_message("", waiting=True)
+    assert body == "A folder is not available. Waiting for it."
+    _, body = ocr_failed_message("a.pdf", " ")
+    assert body == "Could not make a.pdf searchable. The file was not moved."
+
+
+def test_set_aside_text_names_only_what_was_not_filed():
+    assert set_aside_text({"filed": 3}) == ""
+    assert set_aside_text({"filed": 3, "duplicate": 2, "review": 1, "dry run": 4}) == (
+        " 1 sent to review. 2 set aside as duplicate. 4 simulated, not moved."
     )

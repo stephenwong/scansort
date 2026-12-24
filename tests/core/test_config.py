@@ -1,11 +1,14 @@
 """Unit tests for scansort.core.config module."""
 
+import ctypes
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from scansort.core import config as config_module
 from scansort.core.config import (
     AppConfig,
     get_default_app_dir,
@@ -14,6 +17,9 @@ from scansort.core.config import (
     save_config,
 )
 from scansort.core.constants import DEFAULT_GEMINI_MODEL, DEFAULT_OCR_LANGUAGE
+
+# The shared fixtures replace this function in every test, so keep the original.
+_REAL_WINDOWS_DOCUMENTS_FOLDER = config_module._windows_documents_folder
 
 
 def test_default_config():
@@ -26,6 +32,13 @@ def test_default_config():
     assert cfg.mirror_log_to_documents is False
     assert cfg.watch_folder is not None
     assert cfg.documents_root is not None
+
+
+def test_readme_names_the_default_folder_depth():
+    readme = Path(__file__).parents[2] / "README.md"
+    lines = readme.read_text(encoding="utf-8").splitlines()
+    (row,) = (line for line in lines if "`--max-depth` |" in line)
+    assert row.split("|")[-2].strip() == str(AppConfig().max_folder_depth)
 
 
 def test_save_and_load_config(tmp_path: Path):
@@ -265,7 +278,7 @@ def test_config_rejects_nested_watch_folder(tmp_path: Path):
         AppConfig(watch_folder=docs_root, documents_root=nested_watch)
 
 
-def test_load_config_semantic_invalid_raises(tmp_path: Path):
+def test_load_config_semantic_invalid_raises(tmp_path: Path, caplog):
     cfg_file = tmp_path / "config.json"
     cfg_file.write_text(
         json.dumps(
@@ -279,7 +292,12 @@ def test_load_config_semantic_invalid_raises(tmp_path: Path):
     )
 
     with pytest.raises(ValueError, match="max_folder_depth"):
+        load_config(cfg_file, strict=True)
+    # Strict callers report the error themselves; others may only skip a value.
+    assert "max_folder_depth" not in caplog.text
+    with pytest.raises(ValueError, match="max_folder_depth"):
         load_config(cfg_file)
+    assert "max_folder_depth" in caplog.text
 
     # Unreadable / undecodable files still fall back to defaults.
     cfg_file.write_text("{broken", encoding="utf-8")
@@ -384,3 +402,156 @@ def test_load_config_model_validator_error_names_fields(tmp_path):
     )
     with pytest.raises(ValueError, match=r"watch_folder.*documents_root"):
         load_config(cfg_file)
+
+
+def test_tests_run_in_a_temporary_home(tmp_path_factory):
+    base = tmp_path_factory.getbasetemp()
+    assert get_default_app_dir().is_relative_to(base)
+    assert AppConfig().documents_root.is_relative_to(base)
+    assert AppConfig().watch_folder.is_relative_to(base)
+
+
+def _report_documents_folder(monkeypatch, folder: Path | None, *, result: int = 0):
+    """Simulate Windows, whose shell reports *folder* as the Documents folder."""
+
+    def get_known_folder_path(folder_id, flags, token, out_ref):
+        # FOLDERID_Documents as Windows stores it, and KF_FLAG_DONT_VERIFY.
+        assert bytes(folder_id._obj).hex() == "d09ad3fd8f23af46adb46c85480369c7"
+        assert flags == 0x4000
+        out_ref._obj.value = str(folder) if folder else None
+        return result
+
+    ole32 = SimpleNamespace(
+        CoInitializeEx=lambda *args: 0,
+        CoUninitialize=lambda: None,
+        CoTaskMemFree=lambda pointer: None,
+    )
+    shell32 = SimpleNamespace(SHGetKnownFolderPath=get_known_folder_path)
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(
+        ctypes, "windll", SimpleNamespace(ole32=ole32, shell32=shell32), raising=False
+    )
+    monkeypatch.setattr(
+        config_module, "_windows_documents_folder", _REAL_WINDOWS_DOCUMENTS_FOLDER
+    )
+
+
+def test_default_documents_root_follows_the_windows_setting(
+    tmp_path: Path, monkeypatch
+):
+    onedrive = tmp_path / "OneDrive" / "Documents"
+    _report_documents_folder(monkeypatch, onedrive)
+    assert AppConfig().documents_root == onedrive
+
+
+def test_default_documents_root_when_windows_cannot_tell(monkeypatch):
+    _report_documents_folder(monkeypatch, None, result=1)
+    assert AppConfig().documents_root == Path.home() / "Documents"
+
+    def fail(*args):
+        raise OSError("access violation")
+
+    monkeypatch.setattr(ctypes.windll.shell32, "SHGetKnownFolderPath", fail)
+    assert AppConfig().documents_root == Path.home() / "Documents"
+
+
+def _write_config(path: Path, **settings: object) -> Path:
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    return path
+
+
+def test_load_config_accepts_an_unreachable_share(tmp_path: Path, monkeypatch):
+    """Windows raises OSError for a share it cannot connect to (WinError 1231)."""
+    share = tmp_path / "nas" / "docs"
+    cfg_file = _write_config(
+        tmp_path / "config.json",
+        watch_folder=str(tmp_path / "Inbox"),
+        documents_root=str(share),
+        max_folder_depth=5,
+    )
+    real_resolve = Path.resolve
+
+    def resolve(self, strict=False):
+        if self == share:
+            raise OSError(1231, "The network location cannot be reached")
+        return real_resolve(self, strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    cfg = load_config(cfg_file)
+    assert cfg.documents_root == share
+    assert cfg.max_folder_depth == 5
+
+
+def test_config_expands_home_and_variables_in_folders(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("SCANS", str(tmp_path / "Scans"))
+    cfg = AppConfig(watch_folder="$SCANS/Inbox", documents_root="~/Docs")
+    assert cfg.watch_folder == tmp_path / "Scans" / "Inbox"
+    assert cfg.documents_root == Path.home() / "Docs"
+
+
+@pytest.mark.parametrize("folder", ["", "   ", "Docs", "%NO_SUCH_VARIABLE%/Docs"])
+@pytest.mark.parametrize("field", ["watch_folder", "documents_root"])
+def test_config_rejects_folders_without_a_full_path(tmp_path: Path, field, folder):
+    """A relative folder would depend on where the app is started."""
+    with pytest.raises(ValueError, match="folder must be a full path"):
+        AppConfig(**{field: folder})
+    cfg_file = _write_config(tmp_path / "config.json", **{field: folder})
+    with pytest.raises(ValueError, match=field):
+        load_config(cfg_file)
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        (b'{"max_folder_depth": 5,}', "is not valid JSON"),
+        (b"[]", "is not a JSON object"),
+        (b'{"watch_folder": "\xff\xfe"}', "cannot be read"),
+    ],
+)
+def test_load_config_strict_raises_for_a_damaged_file(tmp_path: Path, content, reason):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_bytes(content)
+    with pytest.raises(ValueError, match=reason):
+        load_config(cfg_file, strict=True)
+    assert load_config(tmp_path / "missing.json", strict=True) == AppConfig()
+
+
+def test_load_config_overrides_replace_stored_values_before_validation(tmp_path: Path):
+    cfg_file = _write_config(
+        tmp_path / "config.json", gemini_model="gemini-2.5-flash", max_folder_depth=5
+    )
+    cfg = load_config(cfg_file, overrides={"gemini_model": DEFAULT_GEMINI_MODEL})
+    assert cfg.gemini_model == DEFAULT_GEMINI_MODEL
+    assert cfg.max_folder_depth == 5
+    with pytest.raises(ValueError, match="Config file .*gemini_model"):
+        load_config(cfg_file, overrides={"max_folder_depth": 4})
+
+
+def test_load_config_strict_refuses_a_link_to_a_missing_file(tmp_path: Path):
+    """The folder behind the link may only be out of reach at the moment."""
+    link = tmp_path / "config.json"
+    try:
+        link.symlink_to(tmp_path / "Sync" / "config.json")
+    except OSError:
+        pytest.skip("Symlink creation not permitted in this environment")
+
+    with pytest.raises(ValueError, match="is a link to a missing file"):
+        load_config(link, strict=True)
+    assert load_config(link) == AppConfig()
+
+
+def test_save_config_keeps_a_linked_settings_file(tmp_path: Path):
+    """The settings file can be a link into a synchronised folder."""
+    shared = tmp_path / "Sync" / "config.json"
+    shared.parent.mkdir()
+    shared.write_text("{}", encoding="utf-8")
+    link = tmp_path / "config.json"
+    try:
+        link.symlink_to(shared)
+    except OSError:
+        pytest.skip("Symlink creation not permitted in this environment")
+
+    save_config(AppConfig(fallback_folder="Pending"), link)
+
+    assert link.is_symlink()
+    assert load_config(shared).fallback_folder == "Pending"

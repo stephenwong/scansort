@@ -2,8 +2,10 @@
 
 import contextlib
 import logging
+import sys
 import threading
 import tkinter as tk
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from tkinter import filedialog, ttk
@@ -11,18 +13,30 @@ from typing import Any
 
 from scansort.core.config import AppConfig, load_config
 from scansort.core.constants import SUPPORTED_EXTENSIONS
+from scansort.core.fs import remove_link
 from scansort.pipeline.coordinator import ScanSortPipeline
+from scansort.pipeline.dispatcher import filing_outcome
+from scansort.platform.notifications import MISSING_KEY_TEXT, set_aside_text
+from scansort.platform.secrets import get_api_key
 from scansort.platform.toasts import show_toast
-from scansort.ui.singleton_window import SingletonToplevel
+from scansort.ui.singleton_window import SingletonToplevel, bring_to_front
 
 logger = logging.getLogger(__name__)
 
 _ACTIVE_DROP_ZONE_INSTANCE: "DropZoneWindow | None" = None
 _DROP_ZONE_LOCK = threading.Lock()
+# Held while a batch runs, which goes on when its window is closed.
+_BATCH_LOCK = threading.Lock()
+# Closing text of the last batch; written before the lock is released.
+_batch_text = ""
+
+_BATCH_POLL_MS = 200
 
 # Tk file-picker pattern derived from the single supported-extension source.
+# Tk's own dialog on Linux distinguishes upper and lower case.
 _SUPPORTED_FILETYPE_PATTERN = " ".join(
-    f"*{ext}" for ext in sorted(SUPPORTED_EXTENSIONS)
+    f"*{ext}" if sys.platform == "win32" else f"*{ext} *{ext.upper()}"
+    for ext in sorted(SUPPORTED_EXTENSIONS)
 )
 
 
@@ -33,28 +47,26 @@ def open_drop_zone_window(
     on_filed: Callable[[Path], None] | None = None,
 ) -> "DropZoneWindow":
     """Open or focus the singleton Drop Zone window."""
-    with _DROP_ZONE_LOCK:
-        existing = DropZoneWindow._instance()
-        if existing is not None:
-            with contextlib.suppress(tk.TclError):
-                if existing.winfo_exists():
-                    existing.deiconify()
-                    existing.lift()
-                    existing.focus_force()
-                    return existing
-
-        dialog = DropZoneWindow(
-            master=master,
-            config=config,
-            pipeline=pipeline,
-            on_filed=on_filed,
-        )
-        DropZoneWindow._set_instance(dialog)
-        return dialog
+    dead: DropZoneWindow | None = None
+    while True:
+        with _DROP_ZONE_LOCK:
+            existing = DropZoneWindow._instance()
+            if existing is None or existing is dead:
+                dialog = DropZoneWindow(
+                    master=master,
+                    config=config,
+                    pipeline=pipeline,
+                    on_filed=on_filed,
+                )
+                DropZoneWindow._set_instance(dialog)
+                return dialog
+        if bring_to_front(existing):
+            return existing
+        dead = existing
 
 
 class DropZoneWindow(SingletonToplevel):
-    """Tkinter window providing a quick-filing drop target and file picker."""
+    """Tkinter window for quickly filing picked or pasted documents."""
 
     @classmethod
     def _instance(cls) -> "DropZoneWindow | None":
@@ -78,29 +90,43 @@ class DropZoneWindow(SingletonToplevel):
     ) -> None:
         super().__init__(master)
 
-        self.title("ScanSort Quick File & Drop Zone")
-        self.resizable(True, True)
-        self.minsize(440, 320)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        try:
+            self.title("ScanSort Quick File & Drop Zone")
+            self.resizable(True, True)
+            self.minsize(440, 320)
+            self.protocol("WM_DELETE_WINDOW", self.destroy)
 
-        self.app_config: AppConfig = config or load_config()
-        self.pipeline = pipeline or ScanSortPipeline(config=self.app_config)
-        self.on_filed = on_filed
+            self.app_config: AppConfig = config or load_config()
+            self.pipeline = pipeline or ScanSortPipeline(config=self.app_config)
+            self.on_filed = on_filed
 
-        self._processing = False
-        self.copy_var = tk.BooleanVar(value=False)
-        self.topmost_var = tk.BooleanVar(value=False)
-        self.status_var = tk.StringVar(value="Ready to file documents.")
+            # Also True while a batch runs whose window was closed.
+            self._processing = _BATCH_LOCK.locked()
+            self._poll_id: str | None = None
+            self.copy_var = tk.BooleanVar(master=self, value=False)
+            self.topmost_var = tk.BooleanVar(master=self, value=False)
+            self.status_var = tk.StringVar(
+                master=self,
+                value="Still filing the previous batch; please wait..."
+                if self._processing
+                else "Ready to file documents.",
+            )
 
-        self._build_ui()
+            self._build_ui()
+            if self._processing:
+                self._await_batch()
+        except BaseException:
+            # Not destroy(): the opener holds the lock that it takes.
+            self._tear_down()
+            raise
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding="16 16 16 16")
         container.pack(fill=tk.BOTH, expand=True)
 
-        # 1. Drop Target Box
+        # 1. File Selection
         target_frame = ttk.LabelFrame(
-            container, text="Filing Drop Zone", padding="16 16 16 16"
+            container, text="File Documents", padding="16 16 16 16"
         )
         target_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
 
@@ -150,7 +176,10 @@ class DropZoneWindow(SingletonToplevel):
         status_frame.pack(fill=tk.X, side=tk.BOTTOM)
 
         self.lbl_status = ttk.Label(
-            status_frame, textvariable=self.status_var, font=("TkDefaultFont", 9)
+            status_frame,
+            textvariable=self.status_var,
+            font=("TkDefaultFont", 9),
+            wraplength=380,
         )
         self.lbl_status.pack(fill=tk.X, pady=(0, 4))
 
@@ -175,110 +204,147 @@ class DropZoneWindow(SingletonToplevel):
             self.file_documents(paths)
 
     def paste_from_clipboard(self) -> None:
-        """Read a file path from the clipboard and file it."""
+        """File the documents whose paths are in the clipboard, one per line."""
         try:
-            raw = self.clipboard_get().strip().strip("\"'")
-            candidate = Path(raw)
-            if candidate.exists():
-                self.file_documents([candidate])
+            lines = (s.strip().strip("\"'") for s in self.clipboard_get().split("\n"))
+            paths = [Path(s) for s in lines if s]
+            # Any other line means that the clipboard holds ordinary text.
+            bad = [p for p in paths if not p.is_file()]
+            if paths and not bad:
+                self.file_documents(paths)
             else:
-                self.status_var.set(f"Clipboard path not found: {raw}")
+                shown = str(bad[0])[:200] if bad else "(no path)"
+                self.status_var.set(f"Clipboard path not found: {shown}")
         except Exception as e:  # noqa: BLE001
             self.status_var.set(f"Could not read clipboard: {e}")
 
     def file_documents(self, file_paths: list[Path]) -> None:
         """Process documents asynchronously on a background thread."""
+        busy_text = "Already processing documents; please wait..."
         if self._processing:
-            self.status_var.set("Already processing documents; please wait...")
+            self.status_var.set(busy_text)
             return
-        self._processing = True
+        if not get_api_key():
+            self.status_var.set(MISSING_KEY_TEXT)
+            return
         copy_mode = self.copy_var.get()
+        # Last of the checks: the lock is released only when the batch has ended.
+        if not _BATCH_LOCK.acquire(blocking=False):
+            self.status_var.set(busy_text)
+            return
+
+        # The thread must not know the window: a Tk call from it never returns when
+        # the window closes first, and its reference would keep a closed window alive.
+        pipeline, on_filed = self.pipeline, self.on_filed
+
+        def _worker() -> None:
+            global _batch_text
+            text = "The batch was interrupted. Details are in scansort.log."
+            try:
+                text = _file_batch(file_paths, copy_mode, pipeline, on_filed)
+            except Exception:
+                logger.exception("The Drop Zone batch was interrupted")
+            finally:
+                _batch_text = text
+                _BATCH_LOCK.release()
+            show_toast("ScanSort Drop Zone", text)
+
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except RuntimeError:
+            _BATCH_LOCK.release()
+            raise
+        self._processing = True
         self.progress.start(10)
         self.status_var.set(f"Processing {len(file_paths)} document(s)...")
+        self._await_batch()
 
-        def _worker():
-            try:
-                self._process_paths_sync(file_paths, copy_mode)
-            finally:
-                with contextlib.suppress(Exception):
-                    self.after(0, self._on_worker_done)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_worker_done(self) -> None:
-        """Reset the busy guard and stop the progress bar on the Tk thread."""
-        self._processing = False
-        with contextlib.suppress(Exception):
-            self.progress.stop()
-
-    def _set_status(self, text: str) -> None:
-        """Update the status label, marshalling off-thread calls into the Tk event loop."""
-        if threading.current_thread() is threading.main_thread():
-            self.status_var.set(text)
+    def _await_batch(self) -> None:
+        """Look at intervals whether the batch has ended, then show its closing text."""
+        if _BATCH_LOCK.locked():
+            self._poll_id = self.after(_BATCH_POLL_MS, self._await_batch)
             return
-        with contextlib.suppress(Exception):
-            self.after(0, lambda: self.status_var.set(text))
+        self._poll_id = None
+        self._processing = False
+        self.progress.stop()
+        self.status_var.set(_batch_text)
 
-    def _process_paths_sync(
-        self, file_paths: list[Path], copy_mode: bool = False
-    ) -> None:
-        """Process document paths synchronously.
+    def destroy(self) -> None:
+        """Close the window; a running batch goes on without it."""
+        if self._poll_id is not None:
+            with contextlib.suppress(tk.TclError):
+                self.after_cancel(self._poll_id)
+            self._poll_id = None
+        super().destroy()
 
-        Args:
-            file_paths: Resolvable document paths to file.
-            copy_mode: Read from the UI thread by file_documents; preserve original
-                sources when True.
-        """
-        success_count = 0
-        error_count = 0
-        last_dest: Path | None = None
 
-        for path in file_paths:
-            try:
-                resolved = path.resolve()
-            except OSError as e:
-                # F28: a resolve failure must not kill the worker mid-batch and
-                # leave the status stuck on "Processing...".
-                logger.warning("Could not resolve Drop Zone path %s: %s", path, e)
-                error_count += 1
-                continue
-            if not resolved.is_file():
-                logger.warning("Drop Zone file not found: %s", path)
-                error_count += 1
-                continue
+def _file_batch(
+    file_paths: list[Path],
+    copy_mode: bool,
+    pipeline: Any,
+    on_filed: Callable[[Path], None] | None,
+) -> str:
+    """File the documents one after the other and return the closing text.
 
-            if resolved.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                logger.warning(
-                    "Unsupported file type in Drop Zone: %s", resolved.suffix
-                )
-                error_count += 1
-                continue
+    Args:
+        file_paths: Documents to file.
+        copy_mode: Preserve the original files.
+        pipeline: Files each document.
+        on_filed: Called once, after the last document, with its destination.
+    """
+    outcomes: Counter[str] = Counter()
+    error_count = 0
+    last_dest: Path | None = None
 
-            try:
-                dest = self.pipeline.process_file(resolved, preserve_source=copy_mode)
-            except Exception as e:  # noqa: BLE001
-                logger.error("Error filing %s: %s", resolved.name, e)
-                error_count += 1
-                continue
+    for path in file_paths:
+        is_link = path.is_symlink()
+        try:
+            resolved = path.resolve()
+        except OSError as e:
+            # F28: a resolve failure must not kill the worker mid-batch and
+            # leave the status stuck on "Processing...".
+            logger.warning("Could not resolve Drop Zone path %s: %s", path, e)
+            error_count += 1
+            continue
+        if not resolved.is_file():
+            logger.warning("Drop Zone file not found: %s", path)
+            error_count += 1
+            continue
 
+        if resolved.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            logger.warning("Unsupported file type in Drop Zone: %s", resolved.suffix)
+            error_count += 1
+            continue
+
+        # A save in Settings can replace it while this document is being filed.
+        config = pipeline.config
+        try:
+            dest = pipeline.process_file(resolved, preserve_source=copy_mode or is_link)
             if dest is not None:
-                success_count += 1
-                last_dest = dest
-            else:
-                error_count += 1
+                outcomes[filing_outcome(config, dest)] += 1
+        except Exception as e:  # noqa: BLE001
+            logger.error("Error filing %s: %s", resolved.name, e)
+            error_count += 1
+            continue
 
-        # Notify once per batch: rebuilds are expensive (history parse + tree
-        # scan), so per-file callbacks would make an N-file batch O(N^2).
-        if last_dest is not None and self.on_filed:
-            try:
-                self.on_filed(last_dest)
-            except Exception as e:  # noqa: BLE001
-                logger.error("on_filed callback failed for %s: %s", last_dest, e)
-
-        if error_count == 0:
-            status = f"Filed {success_count} document(s) successfully."
+        if dest is not None:
+            last_dest = dest
+            if is_link and not copy_mode and not config.dry_run:
+                remove_link(path)
         else:
-            status = f"Filed {success_count} document(s) with {error_count} error(s)."
+            error_count += 1
 
-        self._set_status(status)
-        show_toast("ScanSort Drop Zone", status)
+    # Notify once per batch: rebuilds are expensive (history parse + tree
+    # scan), so per-file callbacks would make an N-file batch O(N^2).
+    if last_dest is not None and on_filed:
+        try:
+            on_filed(last_dest)
+        except Exception as e:  # noqa: BLE001
+            logger.error("on_filed callback failed for %s: %s", last_dest, e)
+
+    status = f"Filed {outcomes['filed']} document(s)"
+    if error_count:
+        status += f" with {error_count} error(s)."
+    else:
+        status += "." if outcomes.total() > outcomes["filed"] else " successfully."
+    return status + set_aside_text(outcomes)

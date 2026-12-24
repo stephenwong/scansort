@@ -24,6 +24,13 @@ def _bounded_int(low: int, high: int):
     return _parse
 
 
+def _path_arg(value: str) -> Path:
+    """Reject a blank path, which ``Path`` would read as the current directory."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("path must not be empty")
+    return Path(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct command-line argument parser."""
     verbose_parser = argparse.ArgumentParser(add_help=False)
@@ -73,8 +80,10 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[verbose_parser],
         help="Start background drop folder monitor",
     )
-    watch_p.add_argument("--watch-folder", type=Path, help="Override drop folder")
-    watch_p.add_argument("--documents-root", type=Path, help="Override documents root")
+    watch_p.add_argument("--watch-folder", type=_path_arg, help="Override drop folder")
+    watch_p.add_argument(
+        "--documents-root", type=_path_arg, help="Override documents root"
+    )
     watch_p.add_argument(
         "--dry-run",
         action="store_true",
@@ -129,20 +138,23 @@ def build_parser() -> argparse.ArgumentParser:
     ocr_p.add_argument(
         "targets",
         nargs="*",
-        type=Path,
+        type=_path_arg,
         help="PDF file(s) or a Documents root to scan (defaults to configured root)",
     )
     ocr_p.add_argument(
         "--dry-run",
         action="store_true",
         default=argparse.SUPPRESS,
-        help="List OCR candidates without modifying files",
+        help=(
+            "List PDFs that need OCR, and damaged ones that would move to the "
+            "review folder, without changing any file"
+        ),
     )
     ocr_p.add_argument(
         "--limit",
         type=_bounded_int(1, 100000),
         metavar="N",
-        help="Maximum number of PDFs to process",
+        help="Stop after making N PDFs searchable (or moving them to review)",
     )
     ocr_p.add_argument(
         "--language",
@@ -318,7 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         default=20,
-        help="Maximum examples to list with --list (default: 20)",
+        help="Maximum examples to list with --list (0 for all, default: 20)",
     )
     mem_p.add_argument(
         "--json",
@@ -374,6 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_p.add_argument(
         "--set",
         nargs=2,
+        action="append",
         metavar=("KEY", "VALUE"),
         help="Set a specific configuration property",
     )
@@ -381,10 +394,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--set-key", type=str, help="Store Gemini API key securely in credential vault"
     )
     cfg_p.add_argument(
-        "--watch-folder", type=Path, help="Set default scanner drop folder"
+        "--watch-folder", type=_path_arg, help="Set default scanner drop folder"
     )
     cfg_p.add_argument(
-        "--documents-folder", type=Path, help="Set default documents destination folder"
+        "--documents-folder",
+        type=_path_arg,
+        help="Set default documents destination folder",
     )
     cfg_p.add_argument(
         "--gemini-model",

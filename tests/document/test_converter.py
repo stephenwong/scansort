@@ -1,12 +1,18 @@
 """Unit tests for scansort.image_converter module."""
 
+import struct
+import weakref
+from array import array
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
+import img2pdf
+import pikepdf
 import pytest
-from PIL import Image
-from pypdf import PdfReader
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
+from pypdf import PdfReader, apply_configuration
 
 from scansort.document.converter import (
     _extract_dpi,
@@ -398,3 +404,319 @@ def test_multiframe_tiff_normalizes_lazily(tmp_path: Path, monkeypatch):
     assert PdfReader(str(out)).get_num_pages() == 3
     assert normalize_calls["count"] == 3
     assert pre_save_calls["value"] == 1
+
+
+def _page_image(page: pikepdf.Page) -> pikepdf.Object:
+    """Return the only image object of *page*."""
+    ((_, image),) = page.obj.Resources.XObject.items()
+    return image
+
+
+def _filed_pictures(pdf_path: Path) -> list[Image.Image]:
+    """Return the picture on every page, decoded by pikepdf."""
+    with pikepdf.open(pdf_path) as pdf:
+        return [
+            pikepdf.PdfImage(_page_image(page)).as_pil_image() for page in pdf.pages
+        ]
+
+
+def _page_sizes(pdf_path: Path) -> list[tuple[int, int]]:
+    """Return the (width, height) of every page in whole points."""
+    boxes = [page.mediabox for page in PdfReader(pdf_path).pages]
+    return [(round(box.width), round(box.height)) for box in boxes]
+
+
+def _printed_page(size: tuple[int, int], paper: int = 255) -> Image.Image:
+    """Return a gray page with a few lines of print."""
+    page = Image.new("L", size, paper)
+    draw = ImageDraw.Draw(page)
+    for y in range(40, size[1] - 40, 40):
+        draw.text((40, y), "Invoice total due", 20, ImageFont.load_default(24))
+    return page
+
+
+@pytest.mark.parametrize(
+    ("name", "mode", "options"),
+    [
+        ("fax.tif", "1", {"compression": "group4"}),
+        ("fax.png", "1", {}),
+        ("gray.tiff", "L", {"compression": "tiff_lzw"}),
+        ("colour.png", "RGB", {}),
+    ],
+)
+def test_png_and_tiff_pages_keep_every_pixel(
+    tmp_path: Path, name: str, mode: str, options: dict
+):
+    page = _printed_page((603, 801))  # widths that do not fill the last byte of a row
+    if mode == "RGB":
+        page = ImageOps.colorize(page, "navy", "ivory")
+        page = ImageChops.add(page, Image.effect_noise(page.size, 20).convert("RGB"))
+    page = page.convert(mode)
+    source = tmp_path / name
+    page.save(source, dpi=(200, 200), **options)
+
+    pdf = convert_to_pdf(source)
+
+    (filed,) = _filed_pictures(pdf)
+    assert (filed.mode, filed.size) == (page.mode, page.size)
+    assert filed.convert("RGB").tobytes() == page.convert("RGB").tobytes()
+    assert _page_sizes(pdf) == [(217, 288)]
+
+
+def test_large_pages_are_embedded_without_limits_or_detours(tmp_path: Path):
+    noise = Image.effect_noise((900, 1200), 80)
+    colour, fax = tmp_path / "colour.png", tmp_path / "fax.tif"
+    noise.convert("RGB").save(colour)
+    noise.convert("1").save(fax)
+
+    # A noisy colour page at 600 dpi is above the 75 MB that pypdf accepts by default.
+    with (
+        patch("img2pdf.convert", wraps=img2pdf.convert) as embed,
+        apply_configuration(maximum_declared_stream_length=1000),
+    ):
+        (filed,) = _filed_pictures(convert_to_pdf(colour))
+    assert filed.tobytes() == noise.convert("RGB").tobytes()
+    assert embed.call_args.args[0].count(b"IDAT") == 1  # img2pdf is slow with many
+
+    # Joining strips would make img2pdf change a global of Pillow during the save.
+    with patch("img2pdf.transcode_monochrome", side_effect=AssertionError):
+        (filed,) = _filed_pictures(convert_to_pdf(fax))
+    assert filed.tobytes() == noise.convert("1").tobytes()
+
+
+def test_lossless_embedding_failure_falls_back_to_pillow(tmp_path: Path, caplog):
+    source = tmp_path / "scan.png"
+    _printed_page((600, 800)).save(source, dpi=(150, 150))
+
+    with patch("img2pdf.convert", side_effect=img2pdf.PdfTooLargeError("too large")):
+        pdf = convert_to_pdf(source)
+
+    assert _page_sizes(pdf) == [(288, 384)]
+    (filed,) = _filed_pictures(pdf)
+    assert filed.convert("L").getextrema()[0] < 60
+    assert "too large" in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["L", "RGB"])
+def test_png_with_a_dark_transparent_colour_is_filed_on_white(
+    tmp_path: Path, mode: str
+):
+    # Optimizers store black print on a transparent page with gray level 1 as the key.
+    page = _printed_page((600, 800)).point(lambda v: int(v > 128)).convert(mode)
+    source = tmp_path / "optimized.png"
+    page.save(source, transparency=1 if mode == "L" else (1, 1, 1))
+
+    (filed,) = _filed_pictures(convert_to_pdf(source))
+
+    gray = filed.convert("L")
+    assert gray.getpixel((5, 5)) == 255
+    assert gray.getextrema()[0] < 20
+
+
+def test_16bit_png_with_a_colour_key_gets_no_soft_mask(tmp_path: Path):
+    samples = array("H", (v * 257 for v in _printed_page((400, 600)).tobytes()))
+    source = tmp_path / "deep.png"
+    Image.frombytes("I;16", (400, 600), samples.tobytes()).save(
+        source, transparency=65535
+    )
+
+    with pikepdf.open(convert_to_pdf(source)) as pdf:
+        assert "/SMask" not in _page_image(pdf.pages[0])
+
+
+@pytest.mark.parametrize("orientation", [5, 6, 7, 8])
+def test_uncompressed_gray_tiff_stored_sideways_is_filed_upright(
+    tmp_path: Path, orientation: int
+):
+    upright = _printed_page((400, 600))
+    turns = {5: "TRANSPOSE", 6: "ROTATE_90", 7: "TRANSVERSE", 8: "ROTATE_270"}
+    stored = upright.transpose(Image.Transpose[turns[orientation]])
+    source = tmp_path / "sideways.tif"
+    stored.save(source, tiffinfo={274: orientation})
+
+    (filed,) = _filed_pictures(convert_to_pdf(source))
+
+    assert filed.size == upright.size
+    assert filed.convert("L").tobytes() == upright.tobytes()
+
+
+@pytest.mark.parametrize(
+    ("paper", "ink", "tiffinfo"),
+    [(4080, 0, {}), (0, 60000, {262: 0})],
+    ids=["12-bit-samples", "white-is-zero"],
+)
+def test_deep_gray_tiff_is_filed_with_white_paper(
+    tmp_path: Path, paper: int, ink: int, tiffinfo: dict
+):
+    print_mask = Image.new("1", (400, 600), 0)
+    print_mask.paste(1, (100, 100, 300, 200))
+    samples = array(
+        "H", (ink if v else paper for v in print_mask.convert("L").tobytes())
+    )
+    page = Image.frombytes("I;16", (400, 600), samples.tobytes())
+    source = tmp_path / "deep.tif"
+    page.save(source, tiffinfo=tiffinfo, save_all=True, append_images=[page.copy()])
+
+    filed = _filed_pictures(convert_to_pdf(source))
+
+    assert len(filed) == 2
+    for picture in filed:
+        gray = picture.convert("L")
+        assert gray.getpixel((5, 5)) > 240
+        assert gray.getpixel((200, 150)) < 30
+
+
+def test_tiff_without_resolution_tags_gets_the_default_dpi(tmp_path: Path):
+    source = tmp_path / "plain.tiff"
+    Image.new("L", (2480, 3508), 255).save(source)
+
+    assert _page_sizes(convert_to_pdf(source)) == [(595, 842)]
+
+
+def test_every_page_keeps_its_own_width_and_height(tmp_path: Path):
+    fax = tmp_path / "fax.tiff"
+    Image.new("1", (1728, 1078), 1).save(fax, dpi=(204, 98))
+    assert _page_sizes(convert_to_pdf(fax)) == [(610, 792)]
+
+    exif = Image.Exif()
+    exif[0x0112] = 6  # stored sideways, so the two values belong to the other axes
+    sideways = tmp_path / "sideways.png"
+    Image.new("L", (1078, 1728), 255).save(sideways, dpi=(98, 204), exif=exif)
+    assert _page_sizes(convert_to_pdf(sideways)) == [(610, 792)]
+
+    mixed = tmp_path / "mixed.tiff"
+    fine, coarse = Image.new("1", (2480, 3508), 1), Image.new("1", (1240, 1754), 1)
+    coarse.encoderinfo = {"dpi": (150, 150)}
+    fine.save(mixed, save_all=True, append_images=[coarse], dpi=(300, 300))
+    assert _page_sizes(convert_to_pdf(mixed)) == [(595, 842), (595, 842)]
+
+
+def test_converted_image_carries_its_creation_date(tmp_path: Path):
+    source = tmp_path / "scan.tiff"
+    pages = [Image.new("1", (100, 100), 1) for _ in range(2)]
+    pages[0].save(source, save_all=True, append_images=pages[1:])
+
+    metadata = PdfReader(convert_to_pdf(source)).metadata
+
+    assert metadata is not None
+    for date in (metadata.creation_date, metadata.modification_date):
+        assert date is not None
+        assert abs(datetime.now(UTC) - date) < timedelta(minutes=5)
+
+
+def test_multipage_tiff_holds_at_most_two_uncompressed_pages(
+    tmp_path: Path, monkeypatch
+):
+    from scansort.document import converter
+
+    source = tmp_path / "long.tiff"
+    pages = [_printed_page((300, 400)) for _ in range(6)]
+    pages[0].save(source, save_all=True, append_images=pages[1:])
+
+    converted: list[weakref.ref] = []
+    alive: list[int] = []
+    real_normalize = converter._normalize_frame_to_rgb
+
+    def _tracking_normalize(frame):
+        result = real_normalize(frame)
+        converted.append(weakref.ref(result))
+        alive.append(sum(ref() is not None for ref in converted))
+        return result
+
+    monkeypatch.setattr(converter, "_normalize_frame_to_rgb", _tracking_normalize)
+
+    assert len(PdfReader(convert_to_pdf(source)).pages) == 6
+    assert len(alive) == 6
+    assert max(alive) <= 2
+
+
+def _exif_orientation(value: int) -> bytes:
+    """Return a minimal EXIF block that holds only the orientation."""
+    return b"II*\0" + struct.pack("<IHHHIHHI", 8, 1, 0x0112, 3, 1, value, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "exif",
+    [_exif_orientation(0), _exif_orientation(9), b"\0" * 64],
+    ids=["orientation-0", "orientation-9", "zeroed-exif"],
+)
+def test_jpeg_with_invalid_exif_is_embedded_unchanged(tmp_path: Path, exif: bytes):
+    buf = BytesIO()
+    _printed_page((600, 800)).save(buf, format="JPEG", quality=95, dpi=(150, 150))
+    jpeg = buf.getvalue()
+    body = b"Exif\0\0" + exif
+    segment = b"\xff\xe1" + struct.pack(">H", len(body) + 2) + body
+    source = tmp_path / "phone.jpg"
+    source.write_bytes(jpeg[:2] + segment + jpeg[2:])
+
+    with pikepdf.open(convert_to_pdf(source)) as pdf:
+        assert _page_image(pdf.pages[0]).read_raw_bytes() == source.read_bytes()
+
+
+def _phone_photo() -> tuple[bytes, int]:
+    """Return a JPEG with a gray gain map behind the photo, and the photo's size."""
+    buf = BytesIO()
+    photo = _printed_page((1600, 1200)).convert("RGB")
+    gain_map = Image.new("L", (800, 600), 40)
+    photo.save(buf, "MPO", save_all=True, append_images=[gain_map], quality=90)
+    with Image.open(BytesIO(buf.getvalue())) as img:
+        return buf.getvalue(), img.mpinfo[0xB002][0]["Size"]
+
+
+def test_phone_photo_with_a_gain_map_is_one_page(tmp_path: Path, caplog):
+    data, photo_size = _phone_photo()
+    index = data.index(struct.pack("<I", photo_size))
+    outdated = data[:index] + struct.pack("<I", photo_size // 2) + data[index + 4 :]
+    variants = {
+        "complete": data,
+        "helper_removed": data[:photo_size],
+        "outdated_index": outdated[:photo_size],
+    }
+    for name, content in variants.items():
+        source = tmp_path / f"{name}.jpg"
+        source.write_bytes(content)
+        (filed,) = _filed_pictures(convert_to_pdf(source))
+        with Image.open(BytesIO(data)) as photo:
+            assert filed.convert("RGB").tobytes() == photo.convert("RGB").tobytes()
+    assert "Falling back to Pillow" not in caplog.text
+
+    # A mirrored photo takes the Pillow path, which must skip the gain map, too.
+    exif = Image.Exif()
+    exif[0x0112] = 2
+    mirrored = tmp_path / "mirrored.jpg"
+    with Image.open(BytesIO(data)) as photo:
+        frames = [photo.convert("RGB"), Image.new("L", (800, 600), 40)]
+    frames[0].save(
+        mirrored, "MPO", save_all=True, append_images=frames[1:], exif=exif.tobytes()
+    )
+    assert [p.size for p in _filed_pictures(convert_to_pdf(mirrored))] == [(1600, 1200)]
+
+
+def test_reduced_copies_in_a_tiff_are_no_pages(tmp_path: Path):
+    source = tmp_path / "scan.tiff"
+    page, thumbnail = _printed_page((600, 800)), Image.new("L", (150, 200), 200)
+    thumbnail.encoderinfo = {"tiffinfo": {254: 1}}
+    second = _printed_page((600, 800))  # a real page with the wrong tag
+    second.encoderinfo = {"tiffinfo": {254: 1}}
+    page.save(source, save_all=True, append_images=[thumbnail, second])
+
+    sizes = [picture.size for picture in _filed_pictures(convert_to_pdf(source))]
+
+    assert sizes == [(600, 800), (600, 800)]
+
+
+def test_refused_access_is_not_taken_for_an_unsupported_picture(tmp_path: Path):
+    """A picture that another program has locked must not lose quality."""
+    photo = tmp_path / "scan.jpg"
+    _create_sample_image(photo, img_format="JPEG")
+    target = tmp_path / "scan.pdf"
+
+    with (
+        patch(
+            "scansort.document.converter._convert_jpeg_lossless",
+            side_effect=PermissionError("in use by another program"),
+        ),
+        pytest.raises(PermissionError, match="in use by another program"),
+    ):
+        convert_to_pdf(photo, output_path=target)
+    assert not target.exists()

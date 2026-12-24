@@ -9,9 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scansort.core.constants import DEFAULT_DESCRIPTION, MAX_DESCRIPTION_LENGTH
 from scansort.core.timeutil import sydney_now
 
+#: Control characters, characters that Windows forbids in file names, and
+#: punctuation, including typographic dashes, quotes and bullets.
 _INVALID_CHARS_REGEX: re.Pattern = re.compile(
-    r'[\x00-\x1f\x7f<>:"/\\|?*,\.;!\'#\$%&\(\)\[\]\{\}=+]'
+    r'[\x00-\x1f\x7f-\x9f<>:"/\\|?*,\.;!\'#\$%&\(\)\[\]\{\}=+'
+    r"\u2010-\u2015\u2018-\u201f\u2022\u2212]"
 )
+_APOSTROPHES_REGEX: re.Pattern = re.compile(r"['\u2018\u2019\u02bc]")
 
 
 def _strip_format_characters(value: str) -> str:
@@ -35,8 +39,10 @@ def sanitize_description(desc: object, max_length: int = MAX_DESCRIPTION_LENGTH)
     if not desc_str or not desc_str.strip():
         return DEFAULT_DESCRIPTION
 
+    # Close up possessives ("Driver's" -> "Drivers") instead of splitting them
+    cleaned = _APOSTROPHES_REGEX.sub("", desc_str)
     # Replace invalid Windows chars and punctuation with spaces
-    cleaned = _INVALID_CHARS_REGEX.sub(" ", desc_str)
+    cleaned = _INVALID_CHARS_REGEX.sub(" ", cleaned)
     # Replace dashes and underscores with spaces to split words cleanly
     cleaned = cleaned.replace("-", " ").replace("_", " ")
     cleaned = _strip_format_characters(cleaned)
@@ -72,7 +78,8 @@ def sanitize_date(date_str: object) -> str:
         6-digit YYMMDD date string.
     """
     if date_str is not None:
-        clean = str(date_str).strip().replace("-", "").replace("/", "")
+        clean = unicodedata.normalize("NFKC", str(date_str)).strip()
+        clean = clean.replace("-", "").replace("/", "")
         result = _valid_yymmdd(clean)
         if result is not None:
             return result
@@ -82,8 +89,10 @@ def sanitize_date(date_str: object) -> str:
 
 def _valid_yymmdd(clean: str) -> str | None:
     """Return the YYMMDD form for a 6- or 8-digit real date, or None if invalid."""
-    if not clean.isdigit():
+    if not clean.isdecimal():
         return None
+    # Digits of every script count, but file names carry ASCII digits only.
+    clean = "".join(str(int(digit)) for digit in clean)
     if len(clean) == 6 and _is_valid_calendar_date(
         int(clean[0:2]), int(clean[2:4]), int(clean[4:6])
     ):
@@ -155,6 +164,16 @@ class GeminiClassificationResponse(_ClassificationFields):
 
     model_config = ConfigDict(extra="ignore")
 
+    # Not in the docstring, which is sent to Gemini: fields without a default are
+    # required in the schema. A missing confidence would send a correct answer to
+    # review, and a missing orientation would leave the page as it was scanned.
+    confidence: float = Field(
+        ge=0.0, le=1.0, description="Confidence score from 0.0 to 1.0"
+    )
+    orientation_correction: int = Field(
+        description="Degrees to rotate clockwise (0, 90, 180, 270)"
+    )
+
 
 class DocumentClassification(_ClassificationFields):
     """Domain classification model used by ScanSort pipeline and audit logger."""
@@ -180,6 +199,12 @@ class DocumentClassification(_ClassificationFields):
     )
     thoughts_tokens: int = Field(
         default=0, ge=0, description="Thinking token count from Gemini API"
+    )
+    gemini_model: str = Field(
+        default="", description="Model that was asked; empty for a local decision"
+    )
+    classification_failed: bool = Field(
+        default=False, description="True when no usable answer came from Gemini"
     )
     estimated_cost_usd: str | float | None = Field(
         default=None, description="Formatted estimated USD cost string or float"

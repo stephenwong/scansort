@@ -1,11 +1,21 @@
 """Unit tests for scansort.file_stabilizer module."""
 
+import errno
+import os
+import signal
+import sys
 import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from scansort.pipeline.stabilizer import is_file_locked, wait_for_file_stability
+import pytest
+
+from scansort.pipeline.stabilizer import (
+    is_file_locked,
+    lacks_read_permission,
+    wait_for_file_stability,
+)
 
 
 def test_wait_for_file_stability_immediate_for_static_file(tmp_path: Path):
@@ -142,6 +152,9 @@ def test_is_file_locked_readonly_file(tmp_path: Path):
 
 def test_is_file_locked_windows_mock(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(
+        "scansort.pipeline.stabilizer._has_writer_windows", lambda _path: False
+    )
     test_file = tmp_path / "win_locked.pdf"
     test_file.write_bytes(b"content")
 
@@ -159,6 +172,7 @@ def test_is_file_locked_windows_mock(tmp_path: Path, monkeypatch):
 
 def test_is_file_locked_posix_flock_error(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr(signal, "SIGURG", 23, raising=False)  # missing on Windows
     test_file = tmp_path / "posix_locked.pdf"
     test_file.write_bytes(b"content")
 
@@ -221,6 +235,7 @@ def test_wait_for_file_stability_resets_last_size_on_empty(tmp_path: Path):
         poll_count += 1
         stat_res = MagicMock()
         stat_res.st_mode = 0o100644
+        stat_res.st_mtime_ns = 1
         if poll_count == 1:
             stat_res.st_size = 0  # First poll is 0 bytes
         elif poll_count == 2:
@@ -277,3 +292,182 @@ def test_is_file_locked_avoids_pre_open_exists_and_is_dir(tmp_path: Path, monkey
     assert is_file_locked(pdf) is False
     assert is_file_locked(missing) is True
     assert is_file_locked(folder) is True
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="read leases exist on Linux only")
+def test_is_file_locked_while_a_program_has_the_file_open_for_writing(tmp_path: Path):
+    """A scan program that adds pages takes no lock while it keeps the file open."""
+    scan = tmp_path / "scan.tif"
+    with open(scan, "wb") as writer:
+        writer.write(b"page 1")
+        writer.flush()
+        assert is_file_locked(scan) is True
+        # Some network mounts report a writer that does not exist.
+        long_ago = time.time() - 120
+        os.utime(scan, (long_ago, long_ago))
+        assert is_file_locked(scan) is False
+        os.utime(scan)
+    assert is_file_locked(scan) is False
+    with open(scan, "rb"):
+        assert is_file_locked(scan) is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="read leases exist on Linux only")
+def test_file_is_stable_only_after_its_writer_has_closed_it(tmp_path: Path):
+    scan = tmp_path / "scan.tif"
+    first_page_written = threading.Event()
+    closed = threading.Event()
+
+    def scan_two_pages():
+        with open(scan, "wb") as f:
+            f.write(b"page 1")
+            f.flush()
+            first_page_written.set()
+            time.sleep(0.3)
+            f.write(b"page 2")
+            closed.set()
+
+    writer = threading.Thread(target=scan_two_pages)
+    writer.start()
+    first_page_written.wait()
+    assert wait_for_file_stability(scan, timeout=5.0, poll_interval=0.01) is True
+    assert closed.is_set()
+    writer.join()
+    assert scan.read_bytes() == b"page 1page 2"
+
+
+@pytest.mark.parametrize(
+    ("handle", "error", "locked"),
+    [
+        (None, 32, True),  # sharing violation: somebody writes
+        (None, 5, False),  # access denied: left to the ordinary open
+        (7, 0, False),
+    ],
+)
+def test_is_file_locked_asks_windows_for_a_writer(
+    tmp_path: Path, monkeypatch, handle: int | None, error: int, locked: bool
+):
+    scan = tmp_path / "scan.tif"
+    scan.write_bytes(b"page 1")
+    kernel32 = MagicMock()
+    kernel32.CreateFileW.return_value = handle
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(
+        "ctypes.WinDLL", MagicMock(return_value=kernel32), raising=False
+    )
+    monkeypatch.setattr("ctypes.get_last_error", lambda: error, raising=False)
+    with patch.dict("sys.modules", {"msvcrt": MagicMock()}):
+        assert is_file_locked(scan) is locked
+    path, access, sharing = kernel32.CreateFileW.call_args.args[:3]
+    assert (path, access) == (str(scan), 0x80000000)
+    assert not sharing & 0x2, "a writer must not be tolerated"
+    assert kernel32.CloseHandle.call_count == (1 if handle else 0)
+
+
+@pytest.mark.parametrize(
+    ("platform", "error", "in_use", "expected"),
+    [
+        ("linux", PermissionError, False, True),
+        ("win32", PermissionError, False, True),
+        ("win32", PermissionError, True, False),  # another program has it open
+        ("linux", FileNotFoundError, False, False),
+        ("linux", None, False, False),
+    ],
+)
+def test_lacks_read_permission(
+    tmp_path: Path, monkeypatch, platform: str, error, in_use: bool, expected: bool
+):
+    """Windows refuses a file in use and a file without permission alike."""
+    scan = tmp_path / "scan.pdf"
+    scan.write_bytes(b"document")
+    monkeypatch.setattr("sys.platform", platform)
+    monkeypatch.setattr(
+        "scansort.pipeline.stabilizer._has_writer_windows", lambda _path: in_use
+    )
+    with patch("scansort.pipeline.stabilizer.open", create=True) as opened:
+        opened.side_effect = error
+        assert lacks_read_permission(scan) is expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock is POSIX-only")
+def test_is_file_locked_accepts_the_lock_rules_of_nfs(tmp_path: Path, monkeypatch):
+    """NFSv4 refuses an exclusive lock on a file that is open for reading."""
+    import fcntl
+
+    scan = tmp_path / "scan.pdf"
+    scan.write_bytes(b"document")
+    real_flock = fcntl.flock
+
+    def nfs_flock(fd, operation):
+        if operation & fcntl.LOCK_EX:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        real_flock(fd, operation)
+
+    with open(scan, "rb") as other:
+        real_flock(other, fcntl.LOCK_EX)
+        assert is_file_locked(scan) is True
+    monkeypatch.setattr("fcntl.flock", nfs_flock)
+    assert is_file_locked(scan) is False
+
+
+def test_file_of_full_size_that_is_still_being_filled_is_not_stable(tmp_path: Path):
+    """Explorer sets the final size first and then copies the content."""
+    scan = tmp_path / "scan.png"
+    last_write = 0.0
+
+    def copy_in_steps():
+        nonlocal last_write
+        for number in range(8):
+            with open(scan, "r+b") as f:
+                f.seek(number * 10)
+                f.write(b"0123456789")
+            last_write = time.monotonic()
+            time.sleep(0.05)
+
+    scan.write_bytes(bytes(80))
+    copier = threading.Thread(target=copy_in_steps)
+    copier.start()
+    with patch("scansort.pipeline.stabilizer.is_file_locked", return_value=False):
+        assert wait_for_file_stability(
+            scan, timeout=5.0, poll_interval=0.05, stable_count=4
+        )
+    stable_at = time.monotonic()
+    copier.join()
+    assert stable_at > last_write
+    assert scan.read_bytes() == b"0123456789" * 8
+
+
+def test_file_that_is_closed_during_the_last_pause_is_stable(tmp_path: Path):
+    scan = tmp_path / "scan.pdf"
+    scan.write_bytes(b"document")
+    clock = MagicMock(now=0.0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
+    with (
+        patch("scansort.pipeline.stabilizer.time", clock),
+        patch(
+            "scansort.pipeline.stabilizer.is_file_locked",
+            side_effect=lambda _path: clock.now < 2.0,
+        ),
+    ):
+        assert wait_for_file_stability(scan, timeout=2.0, poll_interval=0.5) is True
+
+
+def test_file_is_filed_after_its_folder_was_unreachable_for_a_moment(tmp_path: Path):
+    """Windows reports a file on an unreachable server as missing."""
+    share = tmp_path / "share"
+    share.mkdir()
+    scan = share / "scan.pdf"
+    scan.write_bytes(b"document")
+    share.rename(tmp_path / "offline")
+    back = threading.Timer(0.15, (tmp_path / "offline").rename, args=(share,))
+    back.start()
+    assert wait_for_file_stability(scan, timeout=5.0, poll_interval=0.02) is True
+    back.join()
+
+
+def test_file_in_a_folder_that_stays_unreachable_is_given_up(tmp_path: Path):
+    scan = tmp_path / "share" / "scan.pdf"
+    started = time.monotonic()
+    assert wait_for_file_stability(scan, timeout=0.2, poll_interval=0.02) is False
+    assert time.monotonic() - started >= 0.2

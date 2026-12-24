@@ -3,6 +3,7 @@
 import http.client
 import logging
 import shutil
+import time
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -25,6 +26,9 @@ from scansort.updater.installer import (
 logger = logging.getLogger(__name__)
 
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
+# Monitoring starts only after the download, so a crawling transfer must end.
+# The limit is generous because the next attempt starts from the first byte.
+DOWNLOAD_TIME_LIMIT = 600.0
 # Cap the total bytes extracted from a release archive so a malicious or
 # corrupt bundle cannot fill the install volume (zip-bomb defense).
 MAX_UNCOMPRESSED_BYTES = 1_000_000_000
@@ -44,7 +48,8 @@ def download_release(
     when GitHub provides one. Any failure removes the partial file.
 
     Raises:
-        UpdateError: On transport errors, size mismatches, or checksum errors.
+        UpdateError: On transport errors, size mismatches, checksum errors, or
+            when the transfer takes longer than ``DOWNLOAD_TIME_LIMIT``.
     """
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,15 +60,22 @@ def download_release(
         info.download_url, headers={"User-Agent": user_agent}
     )
     total = 0
+    deadline = time.monotonic() + DOWNLOAD_TIME_LIMIT
     try:
         try:
             with (
                 opener(request, timeout=timeout) as response,
                 dest_path.open("wb") as out_file,
             ):
-                while chunk := response.read(DOWNLOAD_CHUNK_SIZE):
+                # read() would wait for the full chunk and delay the time check.
+                while chunk := response.read1(DOWNLOAD_CHUNK_SIZE):
                     out_file.write(chunk)
                     total += len(chunk)
+                    if total != info.size_bytes and time.monotonic() > deadline:
+                        raise UpdateError(
+                            "Download stopped: not finished after "
+                            f"{DOWNLOAD_TIME_LIMIT / 60:.0f} minutes."
+                        )
         except (OSError, http.client.HTTPException, ValueError) as e:
             raise UpdateError(f"Download failed: {e}") from e
 
@@ -127,18 +139,21 @@ def extract_bundle(zip_path: Path, dest_dir: Path) -> Path:
                                 "Release archive exceeds the uncompressed size cap."
                             )
                         out_file.write(chunk)
-    except zipfile.BadZipFile as e:
-        raise UpdateError("Release archive is corrupt.") from e
+    except UpdateError:
+        raise
     except (zipfile.LargeZipFile, RuntimeError, NotImplementedError, OSError) as e:
         raise UpdateError(f"Release archive could not be extracted: {e}") from e
+    except Exception as e:
+        # Besides BadZipFile, every compression method has an error type of its own.
+        raise UpdateError("Release archive is corrupt.") from e
     if not (dest_dir / EXECUTABLE_NAME).is_file():
         raise UpdateError("Release bundle does not contain ScanSort.exe.")
     logger.info("Extracted release bundle %s successfully.", zip_path.name)
     return dest_dir
 
 
-def _prune_old_archives(tmp_dir: Path, keep_name: str) -> None:
-    """Remove cached release zips for versions other than ``keep_name``."""
+def prune_old_archives(tmp_dir: Path, keep_name: str | None = None) -> None:
+    """Remove the cached release zips except the one named ``keep_name``."""
     for entry in tmp_dir.glob(_ARCHIVE_GLOB):
         if entry.name != keep_name:
             try:
@@ -181,7 +196,7 @@ def download_and_stage(
         download_release(
             info, zip_path, opener=opener, timeout=timeout, user_agent=user_agent
         )
-    _prune_old_archives(tmp_dir, keep_name=zip_path.name)
+    prune_old_archives(tmp_dir, keep_name=zip_path.name)
 
     if stage_dir.exists():
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -206,4 +221,5 @@ __all__ = [
     "download_and_stage",
     "download_release",
     "extract_bundle",
+    "prune_old_archives",
 ]

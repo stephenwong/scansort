@@ -16,22 +16,28 @@ content or API credentials ever leave the machine for analysis.
 """
 
 import difflib
+import functools
 import json
 import logging
 import math
 import re
-import shutil
+import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from scansort.classification.hints import add_folder_hint
+from scansort.classification.hints import add_folder_hint, move_folder_hints
 from scansort.classification.models import sanitize_description
-from scansort.classification.taxonomy import scan_documents_folders
+from scansort.classification.taxonomy import (
+    find_existing_folder,
+    folder_is_discoverable,
+    scan_documents_folders,
+)
 from scansort.core.config import AppConfig, get_default_app_dir
 from scansort.core.constants import (
+    DEFAULT_MAX_FOLDER_DEPTH,
     DOCTOR_CLUSTER_MIN_SIZE,
     DOCTOR_CLUSTER_SIMILARITY,
     DOCTOR_GHOST_MONTHS,
@@ -40,6 +46,8 @@ from scansort.core.constants import (
     DOCTOR_NEARDUP_PROFILE_THRESHOLD,
     DOCTOR_OVERBROAD_MIN_DOCS,
     DOCTOR_OVERBROAD_TYPES,
+    DRY_RUN_REFUSAL,
+    HINTS_FILENAME,
     HISTORY_CSV_NAME,
     HISTORY_JSONL_NAME,
     OPERATIONS_LOCK_FILENAME,
@@ -48,12 +56,15 @@ from scansort.core.constants import (
     STATUS_DOCTOR_MERGED,
     STATUS_REVIEWED,
     STATUS_SUCCESS,
+    STATUS_UNDONE,
 )
 from scansort.core.fs import (
+    folder_key,
     interprocess_file_lock,
+    is_review_folder,
+    move_into,
     normalize_relative_folder,
     relative_folder_is_safe,
-    resolve_collision,
 )
 from scansort.logging.audit import AuditLogger
 
@@ -74,6 +85,7 @@ __all__ = [
     "SEVERITY_LOW",
     "SEVERITY_MEDIUM",
     "apply_doctor_action",
+    "describe_doctor_action",
     "load_history_for_doctor",
     "render_doctor_report",
     "run_doctor",
@@ -96,6 +108,10 @@ SEVERITY_LOW: str = "LOW"
 _ACTIVE_FILING_STATUSES: frozenset[str] = frozenset(
     {STATUS_SUCCESS, STATUS_COLLISION_RENAMED, STATUS_REVIEWED}
 )
+
+# A merge brings documents into a folder too, but the summary of its row is a
+# note about the merge and says nothing about the document.
+_RECEIVED_STATUSES: frozenset[str] = _ACTIVE_FILING_STATUSES | {STATUS_DOCTOR_MERGED}
 
 _NEVER_FILED_AGE_DAYS: int = 30 * DOCTOR_GHOST_MONTHS
 
@@ -208,15 +224,16 @@ class DoctorReport:
 def load_history_for_doctor(history_path: Path | None = None) -> list[dict[str, Any]]:
     """Read ``history.jsonl`` records for analysis, skipping malformed lines.
 
-    Analysis is a report, never a filing path, so an unreadable history file
-    degrades to an empty list rather than raising.
+    A missing file gives an empty list.
+
+    Raises:
+        OSError: If the file cannot be read; an empty history would make every
+            folder look unused.
     """
     path = history_path or (get_default_app_dir() / HISTORY_JSONL_NAME)
-    if not path.exists():
-        return []
     records: list[dict[str, Any]] = []
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 stripped = line.strip()
                 if not stripped:
@@ -227,18 +244,23 @@ def load_history_for_doctor(history_path: Path | None = None) -> list[dict[str, 
                     continue
                 if isinstance(record, dict):
                     records.append(record)
-    except (OSError, UnicodeError) as e:
-        logger.warning("Could not read history for Taxonomy Doctor: %s", e)
+    except FileNotFoundError:
         return []
     return records
+
+
+def _words(text: str) -> list[str]:
+    """Lowercase words of any script: letters, combining marks, and digits."""
+    normalized = unicodedata.normalize("NFKC", text).lower()
+    return "".join(
+        char if unicodedata.category(char)[0] in "LMN" else " " for char in normalized
+    ).split()
 
 
 def _tokenize(text: str) -> list[str]:
     """Lowercase alphanumeric tokens with generic stopwords removed."""
     return [
-        token
-        for token in re.findall(r"[a-z0-9]+", text.lower())
-        if len(token) > 1 and token not in _STOPWORDS
+        token for token in _words(text) if len(token) > 1 and token not in _STOPWORDS
     ]
 
 
@@ -286,34 +308,54 @@ class _TfidfIndex:
 
 def _normalize_name(folder: str) -> str:
     """Collapse a folder path to a space-separated lowercase token string."""
-    return " ".join(re.findall(r"[a-z0-9]+", folder.lower()))
+    return " ".join(_words(folder))
+
+
+class _FolderName:
+    """A folder path prepared once for the comparison with many others."""
+
+    def __init__(self, folder: str) -> None:
+        self._levels = [_normalize_name(level) for level in folder.split("/")]
+        self._numbers = re.findall(r"\d+", " ".join(self._levels))
+        self._matchers = [
+            difflib.SequenceMatcher(None, "", level) for level in self._levels
+        ]
+
+    def similarity(self, other: "_FolderName", minimum: float = 0.0) -> float:
+        """Lowest ``difflib`` ratio over the path levels of two folders.
+
+        0.0 when the number of levels or any number in the names differs, when a
+        level has no name to compare, or when a level stays below *minimum*.
+        """
+        if len(self._levels) != len(other._levels) or self._numbers != other._numbers:
+            return 0.0
+        lowest = 1.0
+        for level, other_level, matcher in zip(
+            self._levels, other._levels, self._matchers, strict=True
+        ):
+            if not level or not other_level:
+                return 0.0
+            if level == other_level:
+                continue
+            matcher.set_seq1(other_level)
+            # Both are cheap upper bounds of the expensive ratio().
+            if matcher.real_quick_ratio() < minimum or matcher.quick_ratio() < minimum:
+                return 0.0
+            lowest = min(lowest, matcher.ratio())
+        return lowest
 
 
 def _name_similarity(left: str, right: str) -> float:
-    """Fuzzy similarity between two folder paths via ``difflib`` ratio."""
-    norm_left, norm_right = _normalize_name(left), _normalize_name(right)
-    if not norm_left or not norm_right:
-        return 0.0
-    return difflib.SequenceMatcher(None, norm_left, norm_right).ratio()
+    """Fuzzy similarity between two folder paths, compared level by level."""
+    return _FolderName(right).similarity(_FolderName(left))
 
 
 def _record_folder(record: dict[str, Any]) -> str:
-    """Return the normalized destination folder recorded in an audit entry."""
-    return normalize_relative_folder(str(record.get("destination_folder") or ""))
+    """Return the folder of an audit entry as :func:`_with_disk_spelling` left it.
 
-
-def _is_within_review_folder(folder: str, fallback_folder: str) -> bool:
-    """Return True when *folder* is the review folder or one of its descendants.
-
-    Invariant G: only the exact review-folder literal bypasses the taxonomy
-    membership gate; a descendant like ``_Review_Needed/Sub`` must never be
-    treated as a proposal-eligible new folder.
+    Do not normalize it again: a name on disk can start with an invisible blank.
     """
-    fallback_norm = (
-        normalize_relative_folder(fallback_folder).lower() or REVIEW_NEEDED_DIR.lower()
-    )
-    candidate = normalize_relative_folder(folder).lower()
-    return candidate == fallback_norm or candidate.startswith(fallback_norm + "/")
+    return str(record.get("destination_folder") or "")
 
 
 def _parse_timestamp(record: dict[str, Any]) -> datetime | None:
@@ -343,14 +385,62 @@ def _parse_timestamp(record: dict[str, Any]) -> datetime | None:
     return parsed
 
 
-def _active_filing_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Filing records that count as a document actually landing in a folder."""
+def _with_disk_spelling(
+    records: list[dict[str, Any]], folders: list[str]
+) -> list[dict[str, Any]]:
+    """Give the folder names in *records* the spelling found on disk.
+
+    An exact match wins, because two folders on Linux can differ only in letter
+    case. A folder that is not listed itself follows its longest listed parent;
+    a name without any match is normalized.
+    """
+    listed = set(folders)
+    by_key: dict[str, str] = {}
+    for folder in folders:
+        by_key.setdefault(folder_key(folder), folder)
+
+    @functools.cache
+    def on_disk(folder: str) -> str:
+        parts = folder.replace("\\", "/").strip("/").split("/")
+        for depth in range(len(parts), 0, -1):
+            prefix = "/".join(parts[:depth])
+            match = prefix if prefix in listed else by_key.get(folder_key(prefix))
+            if match is not None:
+                below = normalize_relative_folder("/".join(parts[depth:]))
+                return f"{match}/{below}" if below else match
+        return normalize_relative_folder(folder)
+
     return [
         record
+        | {"destination_folder": on_disk(str(record.get("destination_folder") or ""))}
         for record in records
-        if str(record.get("status") or "").upper() in _ACTIVE_FILING_STATUSES
-        and _record_folder(record)
     ]
+
+
+def _active_filing_records(
+    records: list[dict[str, Any]],
+    statuses: frozenset[str] = _ACTIVE_FILING_STATUSES,
+) -> list[dict[str, Any]]:
+    """Filing records that count as a document actually landing in a folder.
+
+    Each ``UNDONE`` row cancels the next older filing to the same path, so that a
+    document filed there again after the undo still counts.
+    """
+    undone: Counter[str] = Counter()
+    active: list[dict[str, Any]] = []
+    for record in reversed(records):
+        status = str(record.get("status") or "").upper()
+        path = str(record.get("destination_path") or "")
+        if status == STATUS_UNDONE:
+            if path:
+                undone[path] += 1
+        elif status in statuses and _record_folder(record):
+            if undone[path]:
+                undone[path] -= 1
+            else:
+                active.append(record)
+    active.reverse()
+    return active
 
 
 def _folder_profiles(
@@ -367,27 +457,32 @@ def _folder_profiles(
     return profiles
 
 
+def _entry_count(folder_dir: Path) -> int:
+    """Number of entries in a folder, 0 when it cannot be read."""
+    try:
+        return sum(1 for _ in folder_dir.iterdir())
+    except OSError:
+        return 0
+
+
 def _pick_merge_target(
     left: str,
     right: str,
     filing_counts: Counter[str],
+    docs_root: Path | None = None,
 ) -> tuple[str, str]:
     """Choose (loser, winner) for a near-duplicate pair deterministically.
 
-    The folder with more direct filings wins; ties prefer the shallower path,
-    then the lexicographically smaller path so results are stable across runs.
+    The folder with more direct filings wins; ties prefer the folder that holds
+    more on disk (when *docs_root* is given), then the shallower path, then the
+    lexicographically smaller path so results are stable across runs.
     """
-    left_rank = (
-        filing_counts.get(left, 0),
-        -left.count("/"),
-        left,
-    )
-    right_rank = (
-        filing_counts.get(right, 0),
-        -right.count("/"),
-        right,
-    )
-    if left_rank >= right_rank:
+
+    def rank(folder: str) -> tuple[int, int, int, str]:
+        held = _entry_count(docs_root / folder) if docs_root is not None else 0
+        return (-filing_counts.get(folder, 0), -held, folder.count("/"), folder)
+
+    if rank(left) <= rank(right):
         return right, left
     return left, right
 
@@ -396,23 +491,20 @@ def _detect_near_duplicates(
     folders: list[str],
     records: list[dict[str, Any]],
     filing_counts: Counter[str],
+    docs_root: Path | None = None,
 ) -> list[DoctorFinding]:
     """Flag folders with near-identical names (mergeable) or nearly identical content (advisory)."""
     profiles = _folder_profiles(records)
     profile_docs = [" ".join(profiles.get(folder, [])) for folder in folders]
     index = _TfidfIndex(profile_docs)
-    normalized_names = [_normalize_name(folder) for folder in folders]
+    names = [_FolderName(folder) for folder in folders]
 
     findings: list[DoctorFinding] = []
     for i in range(len(folders)):
-        norm_left = normalized_names[i]
         for j in range(i + 1, len(folders)):
             left, right = folders[i], folders[j]
-            norm_right = normalized_names[j]
-            name_similarity = (
-                difflib.SequenceMatcher(None, norm_left, norm_right).ratio()
-                if norm_left and norm_right
-                else 0.0
+            name_similarity = names[j].similarity(
+                names[i], DOCTOR_NEARDUP_NAME_THRESHOLD
             )
             profile_similarity = 0.0
             if (
@@ -426,7 +518,9 @@ def _detect_near_duplicates(
                 "profile_similarity": round(profile_similarity, 3),
             }
             if name_similarity >= DOCTOR_NEARDUP_NAME_THRESHOLD:
-                loser, winner = _pick_merge_target(left, right, filing_counts)
+                loser, winner = _pick_merge_target(
+                    left, right, filing_counts, docs_root
+                )
                 findings.append(
                     DoctorFinding(
                         kind=KIND_NEAR_DUPLICATE,
@@ -447,6 +541,8 @@ def _detect_near_duplicates(
                     )
                 )
             elif profile_similarity >= DOCTOR_NEARDUP_PROFILE_THRESHOLD:
+                # The search above stops below the threshold without a value.
+                detail["name_similarity"] = round(_name_similarity(left, right), 3)
                 findings.append(
                     DoctorFinding(
                         kind=KIND_NEAR_DUPLICATE,
@@ -467,11 +563,16 @@ def _detect_ghost_folders(
     folders: list[str],
     records: list[dict[str, Any]],
     now: datetime,
+    docs_root: Path,
 ) -> list[DoctorFinding]:
-    """Flag folders that received no filing (direct or descendant) within the window."""
+    """Flag folders that received no document (direct or descendant) within the window.
+
+    A folder without any filing on record counts from the day it was created, and
+    only an empty folder is offered for removal.
+    """
     latest_by_folder: dict[str, datetime] = {}
     folder_set = set(folders)
-    for record in _active_filing_records(records):
+    for record in _active_filing_records(records, _RECEIVED_STATUSES):
         timestamp = _parse_timestamp(record)
         if timestamp is None:
             continue
@@ -490,21 +591,34 @@ def _detect_ghost_folders(
     findings: list[DoctorFinding] = []
     for folder in folders:
         latest = latest_by_folder.get(folder)
+        if latest is not None and latest >= cutoff:
+            continue
+        folder_dir = docs_root / folder
+        try:
+            info = folder_dir.stat()
+            is_empty = not any(folder_dir.iterdir())
+        except OSError:
+            continue
+        action = ACTION_DELETE_EMPTY if is_empty else ACTION_NONE
         if latest is None:
+            # Prefer the creation time: removing a subfolder renews st_mtime.
+            created = getattr(info, "st_birthtime", info.st_mtime)
+            if created >= cutoff.timestamp():
+                continue
             findings.append(
                 DoctorFinding(
                     kind=KIND_GHOST_FOLDER,
                     severity=SEVERITY_LOW,
                     message=(
-                        f"Ghost folder '{folder}': no filings on record "
-                        f"({DOCTOR_GHOST_MONTHS}+ months)"
+                        f"Ghost folder '{folder}': no filings on record, "
+                        f"folder is {DOCTOR_GHOST_MONTHS}+ months old"
                     ),
-                    action=ACTION_DELETE_EMPTY,
+                    action=action,
                     primary_folder=folder,
                     folders=[folder],
                 )
             )
-        elif latest < cutoff:
+        else:
             age_days = (now - latest).days
             findings.append(
                 DoctorFinding(
@@ -514,7 +628,7 @@ def _detect_ghost_folders(
                         f"Ghost folder '{folder}': no filings in "
                         f"{age_days // 30} months"
                     ),
-                    action=ACTION_DELETE_EMPTY,
+                    action=action,
                     primary_folder=folder,
                     folders=[folder],
                     detail={"last_filing": latest.isoformat()},
@@ -601,31 +715,50 @@ def _derive_cluster_folder_name(items: list[Any]) -> tuple[str, list[str]]:
     return name, ranked
 
 
+def _proposal_key(folder: str) -> str:
+    """Return ``folder_key`` without the kind of word separator in the names."""
+    return re.sub(r"[\s_-]+", " ", folder_key(folder))
+
+
 def _detect_review_clusters(
     review_items: list[Any],
     existing_folders: set[str],
     fallback_folder: str = REVIEW_NEEDED_DIR,
+    max_depth: int = DEFAULT_MAX_FOLDER_DEPTH,
 ) -> list[DoctorFinding]:
-    """Propose new folders when a review theme recurs (never auto-created here)."""
-    suggested_groups: dict[str, list[Any]] = defaultdict(list)
+    """Propose new folders when a review theme recurs (never auto-created here).
+
+    Items with an existing suggested folder need no new one, and a folder that
+    the taxonomy scan would not list could never receive a scan.
+    """
+    from scansort.classification.memory import _is_boilerplate_summary
+
+    suggested_groups: dict[str, tuple[str, list[Any]]] = {}
     unsuggested: list[Any] = []
-    existing_lower = {folder.lower() for folder in existing_folders}
+    existing_keys = {_proposal_key(folder) for folder in existing_folders}
+    # A made-up name never starts with the underscore of "_Review_Needed".
+    review_folders = (REVIEW_NEEDED_DIR, fallback_folder)
+    existing_keys |= {_proposal_key(folder).strip() for folder in review_folders}
     for item in review_items:
+        # A blank page and ScanSort's own notices have no theme.
+        is_blank = getattr(item, "document_type", "") == "Blank"
+        if is_blank or _is_boilerplate_summary(getattr(item, "summary", "")):
+            continue
         raw_suggestion = str(getattr(item, "suggested_folder", "") or "").strip()
         suggestion = normalize_relative_folder(raw_suggestion)
         if (
-            raw_suggestion
-            and relative_folder_is_safe(raw_suggestion)
-            and suggestion
-            and not _is_within_review_folder(suggestion, fallback_folder)
-            and suggestion.lower() not in existing_lower
+            not suggestion
+            or not relative_folder_is_safe(raw_suggestion)
+            or is_review_folder(suggestion, fallback_folder)
         ):
-            suggested_groups[suggestion].append(item)
-        else:
             unsuggested.append(item)
+            continue
+        key = _proposal_key(suggestion)
+        if key not in existing_keys and folder_is_discoverable(suggestion, max_depth):
+            suggested_groups.setdefault(key, (suggestion, []))[1].append(item)
 
     findings: list[DoctorFinding] = []
-    for suggestion, items in suggested_groups.items():
+    for suggestion, items in suggested_groups.values():
         if len(items) < DOCTOR_CLUSTER_MIN_SIZE:
             continue
         keywords = _derive_cluster_folder_name(items)[1]
@@ -657,7 +790,9 @@ def _detect_review_clusters(
             name, keywords = _derive_cluster_folder_name(items)
             if not name or not relative_folder_is_safe(name):
                 continue
-            if name.lower() in existing_lower:
+            if _proposal_key(name) in existing_keys or not folder_is_discoverable(
+                name, max_depth
+            ):
                 continue
             findings.append(
                 DoctorFinding(
@@ -700,7 +835,7 @@ def run_doctor(
         max_depth=cfg.max_folder_depth,
         fallback_folder=cfg.fallback_folder,
     )
-    records = load_history_for_doctor(history_path)
+    records = _with_disk_spelling(load_history_for_doctor(history_path), folders)
     if review_items is None:
         from scansort.pipeline.review import get_review_queue
 
@@ -711,17 +846,23 @@ def run_doctor(
     valid_folders = set(folders)
 
     filing_counts: Counter[str] = Counter()
-    for record in _active_filing_records(records):
+    for record in _active_filing_records(records, _RECEIVED_STATUSES):
         folder = _record_folder(record)
         if folder in valid_folders:
             filing_counts[folder] += 1
 
     findings: list[DoctorFinding] = []
-    findings.extend(_detect_ghost_folders(folders, records, reference_now))
-    findings.extend(_detect_near_duplicates(folders, records, filing_counts))
+    findings.extend(
+        _detect_ghost_folders(folders, records, reference_now, cfg.documents_root)
+    )
+    findings.extend(
+        _detect_near_duplicates(folders, records, filing_counts, cfg.documents_root)
+    )
     findings.extend(_detect_overbroad_folders(folders, records))
     findings.extend(
-        _detect_review_clusters(review_items, valid_folders, cfg.fallback_folder)
+        _detect_review_clusters(
+            review_items, valid_folders, cfg.fallback_folder, cfg.max_folder_depth
+        )
     )
 
     findings.sort(
@@ -733,6 +874,17 @@ def run_doctor(
         history_record_count=len(records),
         review_item_count=len(review_items),
     )
+
+
+def describe_doctor_action(finding: DoctorFinding) -> str:
+    """Say what approving *finding* does; empty for advice without an action."""
+    if finding.action == ACTION_MERGE_INTO:
+        return f"merge '{finding.primary_folder}' into '{finding.target_folder}'"
+    if finding.action == ACTION_CREATE_FOLDER:
+        return f"create folder '{finding.target_folder}'"
+    if finding.action == ACTION_DELETE_EMPTY:
+        return f"remove '{finding.primary_folder}' if empty"
+    return ""
 
 
 def render_doctor_report(report: DoctorReport) -> list[str]:
@@ -748,15 +900,9 @@ def render_doctor_report(report: DoctorReport) -> list[str]:
     ]
     for finding in report.findings:
         lines.append(f"  [{finding.severity}] {finding.message}")
-        if finding.action == ACTION_MERGE_INTO:
-            lines.append(
-                f"      -> merge '{finding.primary_folder}' into "
-                f"'{finding.target_folder}'"
-            )
-        elif finding.action == ACTION_CREATE_FOLDER:
-            lines.append(f"      -> create folder '{finding.target_folder}'")
-        elif finding.action == ACTION_DELETE_EMPTY:
-            lines.append(f"      -> remove '{finding.primary_folder}' if empty")
+        action = describe_doctor_action(finding)
+        if action:
+            lines.append(f"      -> {action}")
     return lines
 
 
@@ -768,11 +914,11 @@ def _validate_taxonomy_folder(folder: str, docs_root: Path, label: str) -> Path:
     """
     if not relative_folder_is_safe(folder):
         raise ValueError(f"{label} '{folder}' is not a safe relative folder")
-    clean = normalize_relative_folder(folder)
-    if not clean:
+    if not normalize_relative_folder(folder):
         raise ValueError(f"{label} '{folder}' is not a safe relative folder")
     resolved_root = docs_root.resolve()
-    candidate = (docs_root / clean).resolve()
+    # The name as it is on disk: it may start or end with an invisible blank.
+    candidate = (docs_root / folder).resolve()
     if candidate == resolved_root or not candidate.is_relative_to(resolved_root):
         raise ValueError(f"{label} '{folder}' escapes the documents root")
     return candidate
@@ -781,13 +927,17 @@ def _validate_taxonomy_folder(folder: str, docs_root: Path, label: str) -> Path:
 def _audit_merge_move(
     *,
     source: Path,
-    destination: Path,
+    destination: Path | None,
     winner: str,
     loser: str,
     history_path: Path | None,
     cfg: AppConfig,
 ) -> None:
-    """Write a DOCTOR_MERGED audit record for one moved document."""
+    """Write a DOCTOR_MERGED audit record for one moved document.
+
+    ``destination`` is None for the record of a merged folder that was empty.
+    ``merged_from`` lets waiting review suggestions follow the merge.
+    """
     jsonl_path = history_path or (get_default_app_dir() / HISTORY_JSONL_NAME)
     csv_path = jsonl_path.with_name(HISTORY_CSV_NAME)
     audit = AuditLogger(
@@ -800,13 +950,29 @@ def _audit_merge_move(
             "sha256": "UNKNOWN",
             "original_filename": source.name,
             "original_path": str(source),
-            "new_filename": destination.name,
+            "new_filename": destination.name if destination else "",
             "destination_folder": winner,
-            "destination_path": str(destination),
+            "destination_path": str(destination) if destination else "",
+            "merged_from": loser,
             "summary": f"Taxonomy Doctor merged from '{loser}'",
             "status": STATUS_DOCTOR_MERGED,
         }
     )
+
+
+def _carry_over_learning(
+    loser: str, winner: str, cfg: AppConfig, hints_path: Path
+) -> None:
+    """Move the keyword hints and learned examples of a merged folder (best effort)."""
+    from scansort.classification.memory import MemoryStore, memory_db_path_for
+
+    try:
+        move_folder_hints(loser, winner, hints_path)
+    except (OSError, ValueError) as e:
+        logger.warning("Could not move the keyword hints of '%s': %s", loser, e)
+    if cfg.rag_memory_enabled:
+        store = MemoryStore(memory_db_path_for(get_default_app_dir()))
+        store.move_folder(loser, winner)
 
 
 def apply_doctor_action(
@@ -821,19 +987,28 @@ def apply_doctor_action(
     Returns a human-readable result message.
 
     Raises:
-        ValueError: If the finding is advisory, malformed, or targets a path
-            outside the documents root, or if a merge/delete precondition fails.
+        ValueError: If Dry-Run Mode is on, if the finding is advisory, malformed,
+            or targets a path outside the documents root, or if a merge/delete
+            precondition fails.
         OSError: If the underlying filesystem operation fails.
     """
+    if cfg.dry_run:
+        raise ValueError(DRY_RUN_REFUSAL)
     if finding.action == ACTION_NONE:
         raise ValueError("This finding is advisory and has no automated action")
 
     docs_root = cfg.documents_root
-    lock_path = get_default_app_dir() / OPERATIONS_LOCK_FILENAME
+    app_dir = get_default_app_dir()
+    lock_path = app_dir / OPERATIONS_LOCK_FILENAME
+    hints_path = hints_path or app_dir / HINTS_FILENAME
 
     if finding.action == ACTION_CREATE_FOLDER:
-        target = finding.target_folder
-        if _is_within_review_folder(target, cfg.fallback_folder):
+        # The raw name first: find_existing_folder would drop a leading slash.
+        _validate_taxonomy_folder(finding.target_folder, docs_root, "Proposed folder")
+        target = find_existing_folder(
+            finding.target_folder, docs_root, cfg.max_folder_depth, cfg.fallback_folder
+        )
+        if is_review_folder(target, cfg.fallback_folder):
             raise ValueError(
                 f"Proposed folder '{target}' is inside the review folder; refusing to create it"
             )
@@ -841,7 +1016,14 @@ def apply_doctor_action(
         with interprocess_file_lock(lock_path):
             target_dir.mkdir(parents=True, exist_ok=True)
         if finding.keywords:
-            add_folder_hint(target, finding.keywords, hints_path)
+            try:
+                add_folder_hint(target, finding.keywords, hints_path)
+            except OSError as e:
+                logger.warning("Could not save keyword hints for '%s': %s", target, e)
+                return (
+                    f"Created destination folder '{target}', but its keyword hints "
+                    "could not be saved"
+                )
         return f"Created destination folder '{target}'"
 
     if finding.action == ACTION_MERGE_INTO:
@@ -855,19 +1037,24 @@ def apply_doctor_action(
         with interprocess_file_lock(lock_path):
             if not loser_dir.is_dir():
                 raise ValueError(f"Source folder '{loser}' no longer exists")
-            entries = sorted(loser_dir.iterdir(), key=lambda p: p.name)
+            # Links first: a relative link is broken once the file next to it has moved.
+            entries = sorted(
+                loser_dir.iterdir(), key=lambda p: (not p.is_symlink(), p.name)
+            )
             if any(not entry.is_file() for entry in entries):
                 raise ValueError(
                     f"Folder '{loser}' contains non-file entries; merge them manually first"
                 )
             winner_dir.mkdir(parents=True, exist_ok=True)
             for entry in entries:
-                destination = resolve_collision(winner_dir, entry.name)
                 try:
-                    shutil.move(str(entry), str(destination))
-                except OSError:
-                    destination.unlink(missing_ok=True)
-                    raise
+                    destination = move_into(entry, winner_dir, entry.name)
+                except OSError as e:
+                    raise OSError(
+                        f"Moved {moved_count} of {len(entries)} file(s) from "
+                        f"'{loser}' into '{winner}', then stopped at "
+                        f"'{entry.name}': {e}"
+                    ) from e
                 moved_count += 1
                 # Audit under the lock, immediately per file, so a later move
                 # failure cannot drop the record of a file already relocated.
@@ -879,7 +1066,23 @@ def apply_doctor_action(
                     history_path=history_path,
                     cfg=cfg,
                 )
-            loser_dir.rmdir()
+            try:
+                loser_dir.rmdir()
+            except OSError as e:
+                raise OSError(
+                    f"Moved all {moved_count} file(s) from '{loser}' into "
+                    f"'{winner}', but could not remove '{loser}': {e}"
+                ) from e
+            if not entries:
+                _audit_merge_move(
+                    source=loser_dir,
+                    destination=None,
+                    winner=winner,
+                    loser=loser,
+                    history_path=history_path,
+                    cfg=cfg,
+                )
+            _carry_over_learning(loser, winner, cfg, hints_path)
         return f"Merged {moved_count} file(s) from '{loser}' into '{winner}'"
 
     if finding.action == ACTION_DELETE_EMPTY:

@@ -1,5 +1,6 @@
 """Unit tests for scansort.platform.secrets module (Secrets Vault)."""
 
+import logging
 from unittest.mock import patch
 
 import keyring.errors
@@ -39,7 +40,10 @@ def test_get_api_key_strips_whitespace(monkeypatch):
 
 
 def test_set_api_key_stores_in_keyring():
-    with patch("keyring.set_password") as mock_set:
+    with (
+        patch("keyring.set_password") as mock_set,
+        patch("keyring.get_password", return_value="AIzaSyValidKey123"),
+    ):
         set_api_key("AIzaSyValidKey123")
         mock_set.assert_called_once_with(
             "ScanSort", "GeminiApiKey", "AIzaSyValidKey123"
@@ -158,3 +162,87 @@ def test_redact_secrets_use_vault_false_skips_keyring():
         out = redact_secrets_from_text("failure for AIza" + "a" * 30, use_vault=False)
     mock_get.assert_not_called()
     assert "[REDACTED" in out
+
+
+class _VaultError(Exception):
+    """Like the ``pywintypes.error`` of a Windows vault: a plain Exception."""
+
+
+def test_vault_errors_of_any_type_are_handled(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyKeyFromEnv")
+    for name in ("get_password", "set_password", "delete_password"):
+        monkeypatch.setattr(
+            f"keyring.{name}", lambda *args: (_ for _ in ()).throw(_VaultError("1312"))
+        )
+
+    assert get_api_key() == "AIzaSyKeyFromEnv"
+    with pytest.raises(OSError, match="Failed to store API key"):
+        set_api_key("AIzaSyValidKey123")
+    delete_api_key()  # must not raise
+
+
+def test_get_api_key_names_the_reason_when_the_vault_is_locked(monkeypatch, caplog):
+    locked = keyring.errors.KeyringLocked("Failed to unlock the collection!")
+    with patch("keyring.get_password", side_effect=locked):
+        with caplog.at_level(logging.WARNING):
+            assert get_api_key() is None
+        assert "Failed to unlock the collection!" in caplog.text
+
+        caplog.clear()
+        monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyKeyFromEnv")
+        with caplog.at_level(logging.WARNING):
+            assert get_api_key() == "AIzaSyKeyFromEnv"
+        assert caplog.text == ""
+
+
+def test_get_api_key_can_leave_out_the_environment(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyKeyFromEnv")
+    assert get_api_key(include_env=False) is None
+    with patch("keyring.get_password", return_value="AIzaSyKeyFromKeyring"):
+        assert get_api_key(include_env=False) == "AIzaSyKeyFromKeyring"
+
+
+def test_set_api_key_reports_a_keyring_that_stores_nothing():
+    with (
+        patch("keyring.set_password"),
+        patch("keyring.get_password", return_value=None),
+        pytest.raises(OSError, match="did not store it"),
+    ):
+        set_api_key("AIzaSyValidKey123")
+
+
+@pytest.mark.parametrize(
+    "key", ["AIzaSyFirst\nSecondHalf", "AIzaSyFirst SecondHalf", "AIzaSyK\u00e9y"]
+)
+def test_set_api_key_rejects_characters_that_cannot_be_sent(key):
+    with (
+        patch("keyring.set_password") as mock_set,
+        pytest.raises(ValueError, match="invalid character") as excinfo,
+    ):
+        set_api_key(f"  {key}\n")
+    mock_set.assert_not_called()
+    assert key[:11] not in str(excinfo.value)
+
+
+def test_redact_secrets_finds_a_key_with_a_line_break_in_escaped_form():
+    key = "first-half-of-key\nsecond-half-of-key"
+    redacted = redact_secrets_from_text(
+        f"Illegal header value {key.encode()!r}", key=key
+    )
+    assert "first-half" not in redacted
+    assert "second-half" not in redacted
+
+
+@pytest.mark.parametrize("key", ["AIza" + "a" * 35, "AQ." + "a" * 50])
+def test_redact_secrets_knows_both_key_formats(key):
+    redacted = redact_secrets_from_text(f"invalid\\n{key}!", use_vault=False)
+    assert redacted == "invalid\\n[REDACTED_GEMINI_KEY]!"
+
+
+@pytest.mark.parametrize("length", [9, 12, 15])
+def test_mask_api_key_shows_nothing_of_a_short_value(length):
+    assert mask_api_key("abcdefghijklmnop"[:length]) == "••••••••"
+
+
+def test_mask_api_key_shows_the_ends_of_a_usual_key():
+    assert mask_api_key("AIza" + "x" * 31 + "WXYZ") == "AIza••••••••WXYZ"

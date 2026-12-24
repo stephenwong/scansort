@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from scansort.classification.hints import get_default_hints_path, load_folder_hints
 
 
@@ -137,3 +139,130 @@ def test_load_folder_hints_caches_until_file_changes(tmp_path: Path, monkeypatch
 
     add_folder_hint("Utilities", ["water"], hints_path=hints_file)
     assert load_folder_hints(hints_file) == {"Utilities": ["power", "water"]}
+
+
+def test_add_folder_hint_reuses_the_entry_in_another_letter_case(tmp_path: Path):
+    from scansort.classification.hints import add_folder_hint
+
+    hints_file = tmp_path / "folder_hints.json"
+    hints_file.write_text('{"Finances/ATO": ["payg"]}', encoding="utf-8")
+
+    updated = add_folder_hint("finances/ato", "tax return", hints_file)
+
+    assert updated == {"Finances/ATO": ["payg", "tax return"]}
+    assert load_folder_hints(hints_file) == updated
+
+
+def test_move_folder_hints_keeps_every_other_entry(tmp_path: Path):
+    from scansort.classification.hints import move_folder_hints
+
+    hints_file = tmp_path / "folder_hints.json"
+    data = {"Bill": "Origin", "bills": "agl", "Health": "bupa", "Notes": None}
+    hints_file.write_text(json.dumps(data), encoding="utf-8")
+
+    move_folder_hints("Bill", "Bills", hints_file)
+
+    assert json.loads(hints_file.read_text(encoding="utf-8")) == {
+        "bills": ["agl", "origin"],
+        "Health": "bupa",
+        "Notes": None,
+    }
+
+
+def test_move_folder_hints_without_keywords_writes_nothing(tmp_path: Path):
+    from scansort.classification.hints import move_folder_hints
+
+    hints_file = tmp_path / "folder_hints.json"
+    move_folder_hints("Bill", "Bills", hints_file)
+    assert list(tmp_path.iterdir()) == []
+
+    hints_file.write_text('{"Health": ["bupa"]}', encoding="utf-8")
+    move_folder_hints("Bill", "Bills", hints_file)
+    assert hints_file.read_text(encoding="utf-8") == '{"Health": ["bupa"]}'
+
+
+@pytest.mark.parametrize("content", ['{"Utilities": ["agl"],}', '["Utilities"]'])
+def test_add_folder_hint_leaves_a_damaged_file_alone(tmp_path: Path, content):
+    from scansort.classification.hints import add_folder_hint
+
+    hints_file = tmp_path / "folder_hints.json"
+    hints_file.write_text(content, encoding="utf-8")
+    with pytest.raises(OSError, match="is not"):
+        add_folder_hint("Taxes/2026", "ato", hints_path=hints_file)
+    assert hints_file.read_text(encoding="utf-8") == content
+
+
+def test_add_folder_hint_keeps_every_other_entry(tmp_path: Path):
+    from scansort.classification.hints import add_folder_hint
+
+    hints_file = tmp_path / "folder_hints.json"
+    stored = {
+        "Medical/Dental": "Bupa",
+        "Car": [],
+        "_note": 5,
+        "_comment": "Keep: One Entry per Folder",
+        "Utilities\\Power": ["AGL", 5, None],
+    }
+    hints_file.write_text(json.dumps(stored), encoding="utf-8")
+
+    result = add_folder_hint("Taxes/2026", "ato", hints_path=hints_file)
+    assert json.loads(hints_file.read_text(encoding="utf-8")) == {
+        **stored,
+        "Taxes/2026": ["ato"],
+    }
+    assert result == load_folder_hints(hints_file)
+    assert result["Medical/Dental"] == ["bupa"]
+
+    add_folder_hint("Medical/Dental", "dentist", hints_path=hints_file)
+    assert load_folder_hints(hints_file)["Medical/Dental"] == ["bupa", "dentist"]
+
+
+@pytest.mark.parametrize("twin", ["Finances\\Tax", "Finances/Tax/", " Finances / Tax"])
+def test_two_spellings_of_one_folder_are_joined_and_survive_a_save(
+    tmp_path: Path, twin: str
+):
+    from scansort.classification.hints import add_folder_hint
+
+    def loaded() -> dict[str, set[str]]:
+        return {k: set(v) for k, v in load_folder_hints(hints_file).items()}
+
+    hints_file = tmp_path / "folder_hints.json"
+    stored = {twin: ["ato", "payg"], "Finances/Tax": ["payg", "refund"]}
+    hints_file.write_text(json.dumps(stored), encoding="utf-8")
+    assert loaded() == {"Finances/Tax": {"ato", "payg", "refund"}}
+
+    add_folder_hint("Health", "dentist", hints_file)
+
+    assert loaded() == {
+        "Finances/Tax": {"ato", "payg", "refund"},
+        "Health": {"dentist"},
+    }
+
+
+def test_add_folder_hint_prefers_the_exact_name_over_a_look_alike(tmp_path: Path):
+    from scansort.classification.hints import add_folder_hint
+
+    hints_file = tmp_path / "folder_hints.json"
+    hints_file.write_text('{"ATO": ["payg"], "ato": ["tax"]}', encoding="utf-8")
+
+    add_folder_hint("ato", "refund", hints_file)
+
+    assert load_folder_hints(hints_file) == {"ATO": ["payg"], "ato": ["tax", "refund"]}
+
+
+def test_save_folder_hints_keeps_a_linked_hints_file(tmp_path: Path):
+    from scansort.classification.hints import save_folder_hints
+
+    shared = tmp_path / "Sync" / "folder_hints.json"
+    shared.parent.mkdir()
+    shared.write_text("{}", encoding="utf-8")
+    link = tmp_path / "folder_hints.json"
+    try:
+        link.symlink_to(shared)
+    except OSError:
+        pytest.skip("Symlink creation not permitted in this environment")
+
+    save_folder_hints({"Health": ["dentist"]}, link)
+
+    assert link.is_symlink()
+    assert load_folder_hints(shared) == {"Health": ["dentist"]}

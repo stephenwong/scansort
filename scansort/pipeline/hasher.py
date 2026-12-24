@@ -1,5 +1,6 @@
 """Cryptographic hashing and duplicate scan detection engine."""
 
+import glob
 import hashlib
 import json
 import logging
@@ -7,7 +8,16 @@ import os
 import threading
 from pathlib import Path
 
-from scansort.core.constants import STATUS_UNDONE
+from scansort.core.constants import (
+    DUPLICATES_DIR,
+    STATUS_COLLISION_RENAMED,
+    STATUS_DISMISSED,
+    STATUS_DUPLICATE,
+    STATUS_OCR_BACKFILLED,
+    STATUS_REVIEWED,
+    STATUS_SUCCESS,
+    STATUS_UNDONE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +34,7 @@ def _clear_duplicate_cache() -> None:
 
 
 def _index_line(clean_line: str, records_by_hash: dict[str, list[dict]]) -> None:
+    """File one history row under the scan's digest and the filed PDF's digest."""
     if not clean_line:
         return
     try:
@@ -32,58 +43,49 @@ def _index_line(clean_line: str, records_by_hash: dict[str, list[dict]]) -> None
         return
     if not isinstance(record, dict):
         return
-    sha = record.get("sha256")
-    if isinstance(sha, str) and sha:
-        records_by_hash.setdefault(sha, []).append(record)
+    for sha in {record.get("sha256"), record.get("filed_sha256")}:
+        if isinstance(sha, str) and sha:
+            records_by_hash.setdefault(sha, []).append(record)
 
 
-def _load_records_by_hash(history_file: Path) -> dict[str, list[dict]] | None:
+def _matching_records(history_file: Path, file_hash: str) -> list[dict]:
+    """Return the rows that name *file_hash*, oldest first.
+
+    Only complete lines are cached. A last line without a line break may still be
+    in the middle of being written, so it is read again on every call.
+    """
     try:
         st = history_file.stat()
     except FileNotFoundError:
-        return None
+        return []
 
     cache_key = os.path.normcase(os.path.abspath(str(history_file)))
     with _DUPLICATE_CACHE_LOCK:
+        offset, records_by_hash = 0, {}
         cached = _DUPLICATE_CACHE.get(cache_key)
-
         if cached is not None:
-            dev, ino, offset, records_by_hash = cached
-            if dev == st.st_dev and ino == st.st_ino and st.st_size >= offset:
-                if st.st_size == offset:
-                    return records_by_hash
-                with open(history_file, "rb") as f:
-                    f.seek(offset)
-                    tail = f.read()
-                last_nl = tail.rfind(b"\n")
-                if last_nl == -1:
-                    return records_by_hash
-                complete_tail = tail[: last_nl + 1]
-                new_offset = offset + len(complete_tail)
-                for line in complete_tail.decode(
-                    "utf-8", errors="replace"
-                ).splitlines():
-                    _index_line(line.strip(), records_by_hash)
-                _DUPLICATE_CACHE[cache_key] = (
-                    st.st_dev,
-                    st.st_ino,
-                    new_offset,
-                    records_by_hash,
-                )
-                return records_by_hash
+            dev, ino, cached_offset, cached_records = cached
+            if dev == st.st_dev and ino == st.st_ino and st.st_size >= cached_offset:
+                offset, records_by_hash = cached_offset, cached_records
 
-        records_by_hash = {}
-        with open(history_file, encoding="utf-8") as f:
-            for line in f:
-                _index_line(line.strip(), records_by_hash)
-        # Re-stat size so appended-from-start offset reflects exact byte length read.
+        with open(history_file, "rb") as f:
+            f.seek(offset)
+            tail = f.read()
+        complete, last_line = (
+            tail[: tail.rfind(b"\n") + 1],
+            tail[tail.rfind(b"\n") + 1 :],
+        )
+        for line in complete.split(b"\n"):
+            _index_line(line.decode("utf-8", errors="replace").strip(), records_by_hash)
         _DUPLICATE_CACHE[cache_key] = (
             st.st_dev,
             st.st_ino,
-            st.st_size,
+            offset + len(complete),
             records_by_hash,
         )
-        return records_by_hash
+        unfinished: dict[str, list[dict]] = {}
+        _index_line(last_line.decode("utf-8", errors="replace").strip(), unfinished)
+        return [*records_by_hash.get(file_hash, ()), *unfinished.get(file_hash, ())]
 
 
 def compute_file_sha256(path: Path, chunk_size: int = 65536) -> str:
@@ -107,47 +109,118 @@ def compute_file_sha256(path: Path, chunk_size: int = 65536) -> str:
 
 
 def check_duplicate(
-    file_hash: str, history_file: Path, ignore_path: Path | None = None
+    file_hash: str,
+    history_file: Path,
+    ignore_path: Path | None = None,
+    docs_root: Path | None = None,
 ) -> dict | None:
-    """Check whether a given SHA-256 file hash was previously recorded in history.jsonl.
+    """Return the history row that shows this content is already filed, else None.
 
     Args:
         file_hash: 64-character SHA-256 hex digest.
         history_file: Path to history.jsonl.
-        ignore_path: Optional path whose own prior routing record should be
-            ignored (used when filing a review item so it is not treated as a
-            duplicate of itself).
-
-    Returns:
-        The matched record dictionary if duplicate found, otherwise None.
+        ignore_path: The file being filed. Its own routing row is not an earlier
+            filing, also after the file was moved by hand.
+        docs_root: Documents folder. When given, a filing counts only while the
+            filed copy can still be found somewhere below it, and older filings
+            are tried too.
     """
-    records_by_hash = _load_records_by_hash(history_file)
-    if records_by_hash is None:
+    own = Path(ignore_path) if ignore_path is not None else None
+    filings: list[dict] = []
+    for row in _matching_records(history_file, file_hash):
+        status = row.get("status")
+        recorded = (
+            Path(row["destination_path"]) if row.get("destination_path") else None
+        )
+        if status == STATUS_DUPLICATE:
+            continue  # describes a parked extra copy, not a filing
+        backfilled = status == STATUS_OCR_BACKFILLED
+        if backfilled and not row.get("destination_folder"):
+            continue  # a file outside Documents was rewritten, not filed
+        # A digest of a PDF that ScanSort wrote counts only while that very PDF,
+        # not another one, has the recorded path.
+        written_by_us = backfilled or row.get("sha256") != file_hash
+        if written_by_us and not _has_content(recorded, file_hash):
+            continue
+        if (
+            own is not None
+            and recorded is not None
+            and (
+                _is_same_path(recorded, own)
+                or (recorded.name == own.name and not recorded.is_file())
+            )
+        ):
+            continue  # the file's own row, also after it was moved by hand
+        if status == STATUS_DISMISSED and filings:
+            deleted = row.get("original_path")
+            kept = filings[-1].get("destination_path")
+            if deleted and kept and not _is_same_path(Path(deleted), Path(kept)):
+                continue  # an extra copy was deleted, not the filed document
+        if status == STATUS_UNDONE:
+            # The document can be back in the review folder, where an older row put it,
+            # but not under its old name if another document has that now.
+            left = {row.get("destination_path")}
+            if row.get("restored_path"):
+                left |= {row.get("original_path")} - {row["restored_path"]}
+            filings = [f for f in filings if f.get("destination_path") not in left]
+        elif status == STATUS_DISMISSED:
+            filings.clear()
+        else:
+            filings.append(row)
+    # Review folder paths that a newer filing has emptied: another document can have
+    # the path or the name by now.
+    emptied: set[str | None] = set()
+    for row in reversed(filings):
+        if docs_root is None or not row.get("destination_path"):
+            return row
+        if row["destination_path"] in emptied:
+            continue
+        if row.get("status") == STATUS_REVIEWED:
+            emptied.add(row.get("original_path"))
+        recorded = Path(row["destination_path"])
+        if recorded.is_file() or any(
+            p.parent.name != DUPLICATES_DIR
+            for p in docs_root.rglob(glob.escape(recorded.name))
+        ):
+            return row
+        # The filed PDF may have been filed again; that row names it by its digest.
+        filed_hash = row.get("filed_sha256")
+        if filed_hash and filed_hash != file_hash:
+            later = check_duplicate(filed_hash, history_file, ignore_path, docs_root)
+            if later is not None:
+                return later
+    return None  # no filed copy is left
+
+
+def find_recorded_filing(
+    file_hash: str, history_file: Path, original_path: Path
+) -> Path | None:
+    """Return where the scan *original_path* was filed, if that is its newest row."""
+    rows = [
+        row
+        for row in _matching_records(history_file, file_hash)
+        if row.get("sha256") == file_hash
+    ]
+    if not rows or rows[-1].get("status") not in (
+        STATUS_SUCCESS,
+        STATUS_COLLISION_RENAMED,
+    ):
         return None
+    source, filed = rows[-1].get("original_path"), rows[-1].get("destination_path")
+    if not source or not filed or not _is_same_path(Path(source), original_path):
+        return None
+    return Path(filed)
 
-    ignore_resolved = None
-    if ignore_path is not None:
-        try:
-            ignore_resolved = str(Path(ignore_path).resolve())
-        except OSError:
-            ignore_resolved = None
 
-    with _DUPLICATE_CACHE_LOCK:
-        matches = list(records_by_hash.get(file_hash, ()))
+def _has_content(path: Path | None, file_hash: str) -> bool:
+    try:
+        return path is not None and compute_file_sha256(path) == file_hash
+    except OSError:
+        return False
 
-    latest_record = None
-    for record in matches:
-        if ignore_resolved is not None:
-            destination = record.get("destination_path")
-            try:
-                if destination and str(Path(destination).resolve()) == ignore_resolved:
-                    # The item's own routing record, not a prior filing.
-                    continue
-            except OSError:
-                pass
-        latest_record = record
 
-    if latest_record and latest_record.get("status") != STATUS_UNDONE:
-        return latest_record
-
-    return None
+def _is_same_path(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return False

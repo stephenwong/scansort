@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from pypdf import PdfWriter
 
 from scansort.classification.memory import MemoryStore, memory_db_path_for
@@ -104,6 +105,31 @@ def test_reviewed_indexes_corrected_folder(tmp_path: Path):
     assert store.count() == 1
     hits = store.search("Origin Energy electricity bill")
     assert hits and hits[0].folder == "Health/Dental"
+
+
+@pytest.mark.parametrize(
+    ("folder", "expected"),
+    [
+        ("Finances/Insurance/Pet", True),
+        ("Finances/Insurance/Pet/Claims", False),
+        ("Adobe/Invoices", False),
+    ],
+)
+def test_reviewed_reports_learning_only_for_folders_the_scan_lists(
+    tmp_path: Path, folder: str, expected: bool
+):
+    _, _, cfg, item, paths = _setup(tmp_path)
+    reported: list[bool] = []
+    file_reviewed_item(
+        item=item,
+        target_folder=folder,
+        document_date="260815",
+        description="Invoice",
+        config=cfg,
+        on_indexed=reported.append,
+        **paths,
+    )
+    assert reported == [expected]
 
 
 def test_reviewed_disabled_creates_no_vectors(tmp_path: Path):
@@ -224,3 +250,18 @@ def test_review_filing_ignores_own_routing_record(tmp_path: Path):
     assert seen == []
     assert dest.exists()
     assert "Duplicates" not in dest.parts
+
+
+def test_learned_example_has_the_time_of_the_history_record(tmp_path: Path):
+    _, app_dir, cfg, item, paths = _setup(tmp_path)
+    file_reviewed_item(
+        item=item,
+        target_folder="Health",
+        document_date="260815",
+        description="Dental",
+        config=cfg,
+        **paths,
+    )
+    (example,) = MemoryStore(memory_db_path_for(app_dir)).list_examples()
+    recorded = _read_entries(paths["history_jsonl"])[-1]["timestamp"]
+    assert example["timestamp"] == recorded != ""

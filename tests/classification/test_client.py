@@ -1,13 +1,18 @@
 """Unit tests for scansort.gemini_client module."""
 
 import json
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
+import httpx2
 import pytest
 from google.genai.errors import APIError
 
 from scansort.classification.client import GeminiClassifier
+from scansort.core.timeutil import sydney_now
 
 
 def test_analyze_document_missing_api_key(minimal_pdf: Path):
@@ -825,3 +830,405 @@ def test_classify_document_catches_httpx2_error_and_redacts_secret(tmp_path: Pat
     assert res.target_folder == "_Review_Needed"
     assert res.confidence == 0.0
     assert "AIzaSySecretKey1234567890" not in res.routing_rationale
+
+
+def test_system_instruction_asks_for_a_turn_only_if_all_pages_need_it():
+    """The answer is applied to every page, so a mixed scan must not be turned."""
+    classifier = GeminiClassifier(api_key="AIzaSyDummyKey123")
+    instruction = classifier._build_system_instruction(taxonomy=["Utilities"])
+
+    assert (
+        "other than 0 only if every page shown needs the same turn; otherwise output 0"
+        in instruction
+    )
+
+
+def test_unsure_suggestion_names_the_folder_as_it_is_spelled_on_disk():
+    """Review offers this name, so it must not create a second folder."""
+    result = _classify_text(
+        json.dumps(
+            {
+                "document_date": "260901",
+                "description": "Notice",
+                "target_folder": "finances/ato",
+                "confidence": 0.4,
+            }
+        ),
+        taxonomy=["Finances/ATO"],
+    )
+    assert result.target_folder == "_Review_Needed"
+    assert result.suggested_folder == "Finances/ATO"
+    assert "suggested 'Finances/ATO'" in result.routing_rationale
+
+
+# --- replies that cannot be used as they are ---
+
+
+def _reply(**fields) -> str:
+    """Return a complete Gemini reply as JSON text, with *fields* replaced."""
+    return json.dumps(
+        {
+            "document_date": "260901",
+            "description": "Bank Statement",
+            "target_folder": "Finances/Banking",
+            "confidence": 0.95,
+            "orientation_correction": 0,
+            "document_type": "Statement",
+            "summary": "Statement for August",
+        }
+        | fields
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "finish_reason"),
+    [("", "RECITATION"), (_reply()[:60], "MAX_TOKENS"), ("{}", "SAFETY")],
+)
+def test_reply_without_usable_answer_is_a_failure_with_its_usage(
+    minimal_pdf: Path, text: str, finish_reason: str
+):
+    client = MagicMock()
+    client.models.generate_content.return_value = SimpleNamespace(
+        text=text,
+        prompt_feedback=None,
+        candidates=[SimpleNamespace(finish_reason=finish_reason)],
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=1850, candidates_token_count=120
+        ),
+    )
+    classifier = GeminiClassifier(api_key="dummy", model="gemini-3.5-flash-lite")
+    classifier._client = client
+
+    result = classifier.classify_document(minimal_pdf, taxonomy=["Finances/Banking"])
+
+    assert result.classification_failed is True
+    assert result.target_folder == "_Review_Needed"
+    assert finish_reason in result.summary
+    # Google charges for this call too, so its usage must reach the history.
+    assert (result.prompt_tokens, result.candidates_tokens) == (1850, 120)
+    assert result.estimated_cost_usd > 0
+    assert result.gemini_model == "gemini-3.5-flash-lite"
+
+
+def test_blocked_prompt_names_the_block_reason(minimal_pdf: Path):
+    client = MagicMock()
+    client.models.generate_content.return_value = SimpleNamespace(
+        text=None,
+        prompt_feedback=SimpleNamespace(block_reason="PROHIBITED_CONTENT"),
+        candidates=None,
+        usage_metadata=None,
+    )
+    classifier = GeminiClassifier(api_key="dummy")
+    classifier._client = client
+
+    result = classifier.classify_document(minimal_pdf, taxonomy=["Utilities"])
+
+    assert result.classification_failed is True
+    assert "PROHIBITED_CONTENT" in result.summary
+
+
+@pytest.mark.parametrize("confidence", [95, 55, 1.05, -1, 10**400])
+def test_confidence_outside_the_range_keeps_the_other_fields(confidence):
+    result = _classify_text(
+        _reply(confidence=confidence), taxonomy=["Finances/Banking"]
+    )
+    assert result.description == "Bank_Statement"
+    assert result.document_date == "260901"
+    assert result.suggested_folder == "Finances/Banking"
+    assert result.confidence == 0.0
+    assert result.target_folder == "_Review_Needed"
+    assert result.classification_failed is False
+
+
+def test_infinite_orientation_keeps_the_other_fields():
+    result = _classify_text(
+        _reply(orientation_correction=float("inf")), taxonomy=["Finances/Banking"]
+    )
+    assert result.orientation_correction == 0
+    assert result.description == "Bank_Statement"
+    assert result.document_date == "260901"
+    assert result.target_folder == "Finances/Banking"
+
+
+@pytest.mark.parametrize(
+    ("folder", "suggested"),
+    [("", ""), ("../x", ""), ("Finances/Banking", "Finances/Banking")],
+)
+def test_blank_page_goes_to_blank_scans_whatever_folder_is_named(folder, suggested):
+    result = _classify_text(
+        _reply(document_type="Blank", target_folder=folder),
+        taxonomy=["Finances/Banking"],
+    )
+    assert result.target_folder == "_Review_Needed/Blank_Scans"
+    assert result.suggested_folder == suggested
+
+
+def test_undated_document_is_filed_under_the_current_date():
+    classifier = GeminiClassifier(api_key="dummy")
+    rules = classifier._build_system_instruction(["Utilities"])
+    assert "output 000000" in rules
+    # The model does not know the date, and the instruction must stay static.
+    assert "today's date" not in rules
+
+    before = sydney_now()
+    result = _classify_text(_reply(document_date="000000"))
+    assert result.document_date in {
+        before.strftime("%y%m%d"),
+        sydney_now().strftime("%y%m%d"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("on_disk", "answer"),
+    [
+        ("\u00a0Tax", "\u00a0Tax"),
+        ("\u00a0Tax", "Tax"),
+        ("Fu\u0308hrerschein", "F\u00fchrerschein"),
+        ("F\u00fchrerschein", "Fu\u0308hrerschein"),
+    ],
+)
+def test_folder_is_matched_under_its_name_on_disk(on_disk: str, answer: str):
+    result = _classify_text(
+        _reply(target_folder=answer), taxonomy=["Utilities", on_disk]
+    )
+    assert result.target_folder == on_disk
+    assert result.suggested_folder == on_disk
+
+
+def test_exact_folder_name_wins_over_its_look_alike():
+    result = _classify_text(
+        _reply(target_folder="\u00a0Tax"), taxonomy=["Tax", "\u00a0Tax"]
+    )
+    assert result.target_folder == "\u00a0Tax"
+
+
+def test_parallel_scan_does_not_swap_the_instruction(minimal_pdf: Path):
+    """Another scan can replace the kept instruction between two reads."""
+    classifier = GeminiClassifier(api_key="dummy")
+    classifier._client = client = MagicMock()
+    client.models.generate_content.return_value = MagicMock(text=_reply())
+    own = ((("Finances/Banking",), ()), "own folders")
+    other = ((("Old/Folder",), ()), "folders of the other scan")
+
+    with patch.object(
+        GeminiClassifier,
+        "_static_prompt_cache",
+        PropertyMock(side_effect=[own, other, other]),
+        create=True,
+    ):
+        classifier.classify_document(minimal_pdf, taxonomy=["Finances/Banking"])
+
+    config = client.models.generate_content.call_args.kwargs["config"]
+    assert config.system_instruction == "own folders"
+
+
+def test_calibrated_bar_applies_to_every_spelling_of_the_folder(minimal_pdf: Path):
+    client = MagicMock()
+    client.models.generate_content.return_value = MagicMock(
+        text=_reply(target_folder="F\u00fchrerschein", confidence=0.80)
+    )
+    classifier = GeminiClassifier(api_key="dummy")
+    classifier._client = client
+
+    result = classifier.classify_document(
+        minimal_pdf,
+        taxonomy=["Fu\u0308hrerschein"],
+        folder_thresholds={"f\u00fchrerschein": 0.90},
+    )
+
+    assert result.target_folder == "_Review_Needed"
+    assert result.suggested_folder == "Fu\u0308hrerschein"
+
+
+# --- the call itself ---
+
+
+def test_logged_latency_covers_only_the_gemini_call(minimal_pdf: Path, monkeypatch):
+    clock = [100.0]
+
+    def prepare(_path):
+        clock[0] += 5.0
+        return b"%PDF-1.4"
+
+    def generate_content(**_kwargs):
+        clock[0] += 1.0
+        return MagicMock(text=_reply())
+
+    classifier = GeminiClassifier(api_key="dummy")
+    classifier._client = SimpleNamespace(
+        models=SimpleNamespace(generate_content=generate_content)
+    )
+    monkeypatch.setattr(
+        "scansort.classification.client.time",
+        SimpleNamespace(monotonic=lambda: clock[0]),
+    )
+    with (
+        patch(
+            "scansort.classification.client.prepare_pdf_for_classification",
+            side_effect=prepare,
+        ),
+        patch("scansort.classification.client.log_classification_event") as log_event,
+    ):
+        classifier.classify_document(minimal_pdf, taxonomy=["Finances/Banking"])
+
+    assert log_event.call_args.kwargs["latency_seconds"] == pytest.approx(1.0)
+
+
+def test_log_names_the_model_that_was_asked_and_hides_the_key(
+    minimal_pdf: Path, caplog
+):
+    key = "a-key-without-the-usual-form"
+
+    def generate_content(**_kwargs):
+        # The user picks another model in Settings while the request is running.
+        classifier.model = "gemini-3.5-flash-lite"
+        return MagicMock(text=_reply(folder_reasoning=f"The page shows {key}."))
+
+    classifier = GeminiClassifier(api_key=key, model="gemini-3.1-flash-lite")
+    classifier._client = SimpleNamespace(
+        models=SimpleNamespace(generate_content=generate_content)
+    )
+    with caplog.at_level("DEBUG", logger="scansort"):
+        classifier.classify_document(minimal_pdf, taxonomy=["Finances/Banking"])
+
+    assert "using gemini-3.1-flash-lite" in caplog.text
+    assert "gemini-3.5-flash-lite" not in caplog.text
+    assert "Folder reason: The page shows" in caplog.text
+    assert key not in caplog.text
+
+
+def test_key_with_a_line_break_is_refused_before_it_is_sent(
+    minimal_pdf: Path, monkeypatch
+):
+    """The HTTP library would quote it in an error that redaction cannot match."""
+    monkeypatch.setenv("GEMINI_API_KEY", "first-half\nsecond-half")
+    with (
+        patch("scansort.classification.client.genai.Client") as build,
+        pytest.raises(ValueError, match="invalid character") as excinfo,
+    ):
+        GeminiClassifier().classify_document(minimal_pdf, taxonomy=["Utilities"])
+    build.assert_not_called()
+    assert "half" not in str(excinfo.value)
+
+
+def test_failed_client_after_a_key_change_is_built_again():
+    classifier = GeminiClassifier()
+    with (
+        patch("scansort.classification.client.get_api_key") as get_key,
+        patch("scansort.classification.client.genai.Client") as build,
+    ):
+        build.side_effect = lambda **kwargs: SimpleNamespace(key=kwargs["api_key"])
+        get_key.return_value = "old"
+        assert classifier._get_client().key == "old"
+
+        get_key.return_value = "new"
+        build.side_effect = OSError("certificate file is locked")
+        with pytest.raises(OSError, match="certificate"):
+            classifier._get_client()
+        build.side_effect = lambda **kwargs: SimpleNamespace(key=kwargs["api_key"])
+        assert classifier._get_client().key == "new"
+
+
+def test_parallel_scans_after_a_key_change_never_get_the_old_client():
+    classifier = GeminiClassifier()
+    building = threading.Event()
+
+    def build(**kwargs):
+        if kwargs["api_key"] == "new":
+            building.set()
+            time.sleep(0.1)  # let the second scan ask while the client is built
+        return SimpleNamespace(key=kwargs["api_key"])
+
+    with (
+        patch("scansort.classification.client.get_api_key") as get_key,
+        patch("scansort.classification.client.genai.Client", side_effect=build),
+    ):
+        get_key.return_value = "old"
+        classifier._get_client()
+        get_key.return_value = "new"
+        first = threading.Thread(target=classifier._get_client)
+        first.start()
+        assert building.wait(5)
+        assert classifier._get_client().key == "new"
+        first.join(5)
+
+
+@pytest.fixture
+def gemini_replies(monkeypatch):
+    """Answer the real client from a list of HTTP replies; nothing is sent."""
+    for name in (
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_USE_ENTERPRISE",
+        "GOOGLE_GEMINI_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    replies: list = []
+    requests: list[httpx2.Request] = []
+
+    def handle_request(_transport, request):
+        requests.append(request)
+        reply = replies[min(len(requests), len(replies)) - 1]
+        if isinstance(reply, Exception):
+            raise reply
+        return httpx2.Response(reply[0], json=reply[1])
+
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", handle_request)
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _seconds: None)
+    return SimpleNamespace(replies=replies, requests=requests)
+
+
+_GOOD_HTTP_REPLY = (
+    200,
+    {"candidates": [{"content": {"role": "model", "parts": [{"text": _reply()}]}}]},
+)
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_refused_request_is_sent_again(minimal_pdf: Path, gemini_replies, status: int):
+    gemini_replies.replies += [
+        (status, {"error": {"code": status, "message": "Try again later"}}),
+        _GOOD_HTTP_REPLY,
+    ]
+    result = GeminiClassifier(api_key="dummy").classify_document(
+        minimal_pdf, taxonomy=["Finances/Banking"]
+    )
+    assert result.target_folder == "Finances/Banking"
+    assert len(gemini_replies.requests) == 2
+
+
+def test_request_carries_no_remark_about_the_routing(minimal_pdf: Path, gemini_replies):
+    """The docstring of the reply model is sent as the description of the schema."""
+    gemini_replies.replies.append(_GOOD_HTTP_REPLY)
+    GeminiClassifier(api_key="dummy").classify_document(
+        minimal_pdf, taxonomy=["Finances/Banking"]
+    )
+    body = json.loads(gemini_replies.requests[0].content)
+    assert "review" not in body["generationConfig"]["responseSchema"]["description"]
+
+
+def test_unanswered_request_ends_and_fails(minimal_pdf: Path, gemini_replies):
+    gemini_replies.replies.append(httpx2.ReadTimeout("timed out"))
+    result = GeminiClassifier(api_key="dummy").classify_document(
+        minimal_pdf, taxonomy=["Finances/Banking"]
+    )
+    assert result.classification_failed is True
+    assert result.target_folder == "_Review_Needed"
+    limit = gemini_replies.requests[0].extensions["timeout"]["read"]
+    assert limit is not None and 0 < limit <= 600
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("GOOGLE_GENAI_USE_VERTEXAI", "true"), ("GOOGLE_GENAI_USE_ENTERPRISE", "1")],
+)
+def test_vertex_environment_does_not_redirect_the_request(
+    minimal_pdf: Path, gemini_replies, monkeypatch, name: str, value: str
+):
+    monkeypatch.setenv(name, value)
+    gemini_replies.replies.append(_GOOD_HTTP_REPLY)
+    result = GeminiClassifier(api_key="dummy").classify_document(
+        minimal_pdf, taxonomy=["Finances/Banking"]
+    )
+    assert result.target_folder == "Finances/Banking"
+    (request,) = gemini_replies.requests
+    assert request.url.host == "generativelanguage.googleapis.com"

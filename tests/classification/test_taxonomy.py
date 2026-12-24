@@ -2,6 +2,8 @@
 
 import json
 import os
+import stat
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -9,6 +11,7 @@ import pytest
 
 from scansort.classification.taxonomy import (
     FolderMapper,
+    folder_is_discoverable,
     format_taxonomy_for_prompt,
     scan_documents_folders,
 )
@@ -225,14 +228,14 @@ def test_scan_folders_inaccessible_sibling_does_not_drop_others(tmp_path: Path):
     bad.mkdir(parents=True)
     good2.mkdir(parents=True)
 
-    orig_is_dir = Path.is_dir
+    orig_is_symlink = Path.is_symlink
 
-    def mock_is_dir(self):
+    def mock_is_symlink(self):
         if self.name == "Restricted":
             raise PermissionError("Access Denied")
-        return orig_is_dir(self)
+        return orig_is_symlink(self)
 
-    with patch.object(Path, "is_dir", side_effect=mock_is_dir, autospec=True):
+    with patch.object(Path, "is_symlink", side_effect=mock_is_symlink, autospec=True):
         folders = scan_documents_folders(docs_dir)
         assert "Alpha" in folders
         assert "Beta" in folders
@@ -249,7 +252,12 @@ def test_folder_mapper_external_cache_mtime_update_reloads(tmp_path: Path):
 
     # External modification (simulating another process running rescan)
     (docs_dir / "Beta").mkdir()
-    new_data = {"documents_root": str(docs_dir), "folders": ["Alpha", "Beta"]}
+    new_data = {
+        "documents_root": str(docs_dir),
+        "max_depth": 3,
+        "fallback_folder": "_Review_Needed",
+        "folders": ["Alpha", "Beta"],
+    }
     cache_file.write_text(json.dumps(new_data), encoding="utf-8")
     mtime = cache_file.stat().st_mtime + 5.0
     os.utime(cache_file, (mtime, mtime))
@@ -269,7 +277,12 @@ def test_folder_mapper_docs_root_resolved_cache_hit(tmp_path: Path):
     (docs_dir / "Folder").mkdir(parents=True)
     cache_file = tmp_path / "cache.json"
 
-    new_data = {"documents_root": str(docs_dir) + "/.", "folders": ["Folder"]}
+    new_data = {
+        "documents_root": str(docs_dir) + "/.",
+        "max_depth": 3,
+        "fallback_folder": "_Review_Needed",
+        "folders": ["Folder"],
+    }
     cache_file.write_text(json.dumps(new_data), encoding="utf-8")
 
     mapper = FolderMapper(docs_root=docs_dir, cache_path=cache_file)
@@ -511,6 +524,8 @@ def test_folder_mapper_cache_rejects_symlinked_entries(tmp_path: Path):
         json.dumps(
             {
                 "documents_root": str(docs_root),
+                "max_depth": 3,
+                "fallback_folder": "_Review_Needed",
                 "folders": ["Real", "Linked"],
             }
         ),
@@ -537,3 +552,333 @@ def test_folder_mapper_cache_survives_non_string_documents_root(tmp_path: Path):
 
     mapper = FolderMapper(docs_root=docs_root, cache_path=cache_path)
     assert mapper.get_taxonomy() == ["Alpha"]
+
+
+def test_format_taxonomy_joins_hints_of_one_folder_in_two_letter_cases():
+    """Hint files that were split by an older version are read as one entry."""
+    hints = {"Finances/ATO": ["payg", "tax return"], "finances/ato": ["payg", "notice"]}
+    prompt = format_taxonomy_for_prompt(["Finances/ATO"], hints)
+    assert "Finances/ATO (Hints: payg, tax return, notice)" in prompt
+
+
+def test_find_existing_folder_prefers_the_exact_name(tmp_path: Path):
+    from scansort.classification.taxonomy import find_existing_folder
+
+    for name in ("ATO", "ato", "Medical"):
+        (tmp_path / name).mkdir(exist_ok=True)
+    if len(list(tmp_path.iterdir())) < 3:
+        pytest.skip("the file system does not distinguish letter case")
+
+    assert find_existing_folder("ato", tmp_path, 3, "_Review_Needed") == "ato"
+    assert find_existing_folder("ato ", tmp_path, 3, "_Review_Needed") == "ato"
+    assert find_existing_folder("medical", tmp_path, 3, "_Review_Needed") == "Medical"
+    assert find_existing_folder("New", tmp_path, 3, "_Review_Needed") == "New"
+
+
+@pytest.mark.parametrize("typed", ["Caf\u00e9 ", "./Caf\u00e9", "Caf\u00e9/."])
+def test_find_existing_folder_prefers_the_cleaned_name_over_a_look_alike(
+    tmp_path: Path, typed: str
+):
+    from scansort.classification.taxonomy import find_existing_folder
+
+    (tmp_path / "Cafe\u0301").mkdir()  # sorts first
+    (tmp_path / "Caf\u00e9").mkdir()
+
+    assert find_existing_folder(typed, tmp_path, 3, "_Review_Needed") == "Caf\u00e9"
+
+
+# --- which folders the scan lists ---
+
+
+def test_scan_folders_ignores_program_folders_only_directly_below_the_root(
+    tmp_path: Path,
+):
+    docs = tmp_path / "Documents"
+    for folder in ("Subscriptions/Adobe", "Work/Expenses/Zoom", "Zoom/2026-01-01"):
+        (docs / folder).mkdir(parents=True)
+
+    assert scan_documents_folders(docs) == [
+        "Subscriptions",
+        "Subscriptions/Adobe",
+        "Work",
+        "Work/Expenses",
+        "Work/Expenses/Zoom",
+    ]
+
+
+def test_scan_folders_makes_no_query_per_file(tmp_path: Path):
+    """One query per file blocks the window for minutes on a network drive."""
+    docs = tmp_path / "Documents"
+    (docs / "Bills" / "Water").mkdir(parents=True)
+    for index in range(50):
+        (docs / f"{index}.pdf").touch()
+        (docs / "Bills" / f"{index}.pdf").touch()
+
+    queried: list[str] = []
+    real_stat = Path.stat
+    real_isdir = os.path.isdir
+
+    def spy_stat(self, **kwargs):
+        queried.append(self.name)
+        return real_stat(self, **kwargs)
+
+    def spy_isdir(path):
+        queried.append(os.path.basename(path))
+        return real_isdir(path)
+
+    with (
+        patch.object(Path, "stat", spy_stat),
+        patch("os.path.isdir", side_effect=spy_isdir),
+    ):
+        assert scan_documents_folders(docs) == ["Bills", "Bills/Water"]
+
+    assert [name for name in queried if name.endswith(".pdf")] == []
+
+
+def test_find_existing_folder_returns_the_name_on_disk(tmp_path: Path):
+    from scansort.classification.taxonomy import find_existing_folder
+
+    docs = tmp_path / "Documents"
+    (docs / "\u00a0Tax").mkdir(parents=True)
+    (docs / "Fu\u0308hrerschein").mkdir()
+
+    def find(folder: str) -> str:
+        return find_existing_folder(folder, docs, 3, "_Review_Needed")
+
+    assert find("Tax") == "\u00a0Tax"
+    assert find("f\u00fchrerschein") == "Fu\u0308hrerschein"
+    assert find("New/Folder") == "New/Folder"
+
+    # A new folder goes into the existing parent, not into a look-alike of it.
+    assert find("F\u00fchrerschein/2026/May") == "Fu\u0308hrerschein/2026/May"
+    assert find("New/F\u00fchrerschein") == "New/F\u00fchrerschein"
+
+    (docs / "Tax").mkdir()
+    assert find("Tax") == "Tax"  # an exact match wins over its look-alike
+    assert find("Tax/2026") == "Tax/2026"
+    assert find("\u00a0Tax") == "\u00a0Tax"
+    assert find("\u00a0Tax/") == "\u00a0Tax"
+    assert find("\u00a0Tax/ 2026 ") == "\u00a0Tax/2026"
+    assert find(" Tax \\2026/") == "Tax/2026"
+
+
+@pytest.mark.parametrize(
+    ("folder", "expected"),
+    [
+        ("Finances", True),
+        ("Finances\\Banking/ANZ", True),
+        ("Finances/Banking/ANZ/2026", False),
+        ("Subscriptions/Adobe", True),
+        ("Adobe", False),
+        ("Work/.git", False),
+        ("", False),
+    ],
+)
+def test_folder_is_discoverable_agrees_with_the_scan(
+    tmp_path: Path, folder: str, expected: bool
+):
+    assert folder_is_discoverable(folder, max_depth=3) is expected
+    if folder:
+        name = folder.replace("\\", "/")
+        (tmp_path / name).mkdir(parents=True)
+        assert (name in scan_documents_folders(tmp_path, max_depth=3)) is expected
+
+
+def test_format_taxonomy_joins_hints_of_every_spelling():
+    prompt = format_taxonomy_for_prompt(
+        ["Fu\u0308hrerschein"],
+        {"F\u00fchrerschein": ["licence"], "fu\u0308hrerschein": ["driver", "licence"]},
+    )
+    assert "Fu\u0308hrerschein (Hints: licence, driver)" in prompt
+
+
+# --- when the cached list may be used ---
+
+
+@pytest.mark.parametrize(
+    "settings", [{"max_depth": 4}, {"fallback_folder": "Finances/Banking/ANZ"}]
+)
+def test_cached_list_of_other_settings_is_not_used(tmp_path: Path, settings: dict):
+    docs = tmp_path / "Documents"
+    (docs / "Finances" / "Banking" / "ANZ" / "2026").mkdir(parents=True)
+    cache = tmp_path / "folder_map.json"
+    FolderMapper(docs, cache_path=cache, max_depth=3).refresh()
+
+    restarted = FolderMapper(docs, cache_path=cache, **settings)
+    assert restarted.get_taxonomy() == scan_documents_folders(docs, **settings)
+
+
+def test_list_from_a_clock_that_was_ahead_is_read_again(tmp_path: Path):
+    docs = tmp_path / "Documents"
+    (docs / "Alpha").mkdir(parents=True)
+    cache = tmp_path / "folder_map.json"
+    mapper = FolderMapper(docs, cache_path=cache)
+    mapper.refresh()
+    ahead = cache.stat().st_mtime + 8 * 3600
+    os.utime(cache, (ahead, ahead))
+    (docs / "Beta").mkdir()
+
+    assert FolderMapper(docs, cache_path=cache).get_taxonomy() == ["Alpha", "Beta"]
+    os.utime(cache, (ahead, ahead))
+    (docs / "Gamma").mkdir()
+    assert mapper.get_taxonomy() == ["Alpha", "Beta", "Gamma"]
+
+
+def test_list_survives_a_short_outage_of_the_documents_drive(tmp_path: Path):
+    docs = tmp_path / "Documents"
+    (docs / "Finances" / "Banking").mkdir(parents=True)
+    cache = tmp_path / "folder_map.json"
+    mapper = FolderMapper(docs, cache_path=cache)
+    full = ["Finances", "Finances/Banking"]
+    assert mapper.get_taxonomy() == full
+
+    docs.rename(tmp_path / "unplugged")
+    assert mapper.get_taxonomy() == []
+    (tmp_path / "unplugged").rename(docs)
+    assert mapper.get_taxonomy() == full
+
+    docs.rename(tmp_path / "unplugged")
+    assert mapper.refresh() == []
+    assert json.loads(cache.read_text(encoding="utf-8"))["folders"] == full
+    (tmp_path / "unplugged").rename(docs)
+    assert mapper.get_taxonomy() == full
+
+
+def test_list_from_the_cache_file_survives_a_short_outage(tmp_path: Path):
+    docs = tmp_path / "Documents"
+    (docs / "Finances" / "Banking").mkdir(parents=True)
+    cache = tmp_path / "folder_map.json"
+    full = FolderMapper(docs, cache_path=cache).refresh()
+
+    docs.rename(tmp_path / "unplugged")
+    restarted = FolderMapper(docs, cache_path=cache)
+    assert restarted.get_taxonomy() == []
+    (tmp_path / "unplugged").rename(docs)
+    assert restarted.get_taxonomy() == full
+
+
+def test_older_cache_file_is_not_used_after_a_failed_write(tmp_path: Path):
+    docs = tmp_path / "Documents"
+    (docs / "Alpha").mkdir(parents=True)
+    cache = tmp_path / "folder_map.json"
+    FolderMapper(docs, cache_path=cache).refresh()
+    (docs / "Beta").mkdir()
+
+    restarted = FolderMapper(docs, cache_path=cache)
+    with patch(
+        "scansort.classification.taxonomy.atomic_write",
+        side_effect=PermissionError("in use"),
+    ):
+        assert restarted.refresh() == ["Alpha", "Beta"]
+    assert restarted.get_taxonomy() == ["Alpha", "Beta"]
+
+
+def test_list_with_an_unreadable_folder_is_not_kept(tmp_path: Path):
+    docs = tmp_path / "Documents"
+    (docs / "Finances" / "Banking").mkdir(parents=True)
+    mapper = FolderMapper(docs, cache_path=tmp_path / "folder_map.json")
+    mapper.refresh()
+    (docs / "Finances" / "Tax").mkdir()
+
+    real_iterdir = Path.iterdir
+
+    def locked(self):
+        if self.name == "Finances":
+            raise PermissionError("used by another program")
+        return real_iterdir(self)
+
+    with patch.object(Path, "iterdir", locked):
+        assert mapper.refresh() == ["Finances"]
+    # Neither the short list nor the older one from the file may be used now.
+    assert mapper.get_taxonomy() == ["Finances", "Finances/Banking", "Finances/Tax"]
+
+
+@pytest.mark.parametrize("change", ["linked", "hidden"])
+def test_folders_below_a_linked_or_hidden_parent_are_dropped(
+    tmp_path: Path, monkeypatch, change: str
+):
+    docs = tmp_path / "Documents"
+    (docs / "Finances" / "Banking").mkdir(parents=True)
+    (docs / "Work").mkdir()
+    mapper = FolderMapper(docs, cache_path=tmp_path / "folder_map.json")
+    assert mapper.refresh() == ["Finances", "Finances/Banking", "Work"]
+
+    if change == "linked":
+        (docs / "Finances").rename(tmp_path / "elsewhere")
+        try:
+            (docs / "Finances").symlink_to(
+                tmp_path / "elsewhere", target_is_directory=True
+            )
+        except OSError:
+            pytest.skip("Symlink creation not permitted in this environment")
+    else:
+        real_is_discoverable = mapper._entry_is_discoverable
+        monkeypatch.setattr(
+            mapper,
+            "_entry_is_discoverable",
+            lambda entry: entry.name != "Finances" and real_is_discoverable(entry),
+        )
+
+    assert mapper.get_taxonomy() == ["Work"]
+
+
+@pytest.mark.parametrize("junction", [False, True])
+def test_only_junctions_among_the_reparse_points_are_dropped(
+    tmp_path: Path, monkeypatch, junction: bool
+):
+    """An ordinary OneDrive folder is a reparse point too, but no link."""
+    docs = tmp_path / "Documents"
+    (docs / "Finances").mkdir(parents=True)
+    mapper = FolderMapper(docs, cache_path=tmp_path / "folder_map.json")
+    mapper.refresh()
+
+    entry = MagicMock(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x410)
+    monkeypatch.setattr("scansort.classification.taxonomy.sys.platform", "win32")
+    monkeypatch.setattr("scansort.classification.taxonomy.os.lstat", lambda _p: entry)
+    monkeypatch.setattr(Path, "is_junction", lambda _self: junction)
+    kept = mapper._prune_discoverable(["Finances"])
+    monkeypatch.undo()
+
+    assert kept == ([] if junction else ["Finances"])
+
+
+@pytest.mark.parametrize("change", ["refresh", "reconfigure"])
+def test_rescan_waits_for_a_read_and_is_not_undone(tmp_path: Path, change: str):
+    """The worker reads the list while the user adds a folder and rescans."""
+    old_docs = tmp_path / "Old"
+    new_docs = tmp_path / "New"
+    (old_docs / "Alpha").mkdir(parents=True)
+    (new_docs / "Beta").mkdir(parents=True)
+    mapper = FolderMapper(old_docs, cache_path=tmp_path / "folder_map.json")
+    mapper.refresh()
+
+    reading, go_on = threading.Event(), threading.Event()
+    real_is_discoverable = mapper._entry_is_discoverable
+
+    def slow_is_discoverable(entry):
+        if threading.current_thread() is worker:
+            reading.set()
+            go_on.wait(5)
+        return real_is_discoverable(entry)
+
+    mapper._entry_is_discoverable = slow_is_discoverable
+    worker = threading.Thread(target=mapper.get_taxonomy)
+    worker.start()
+    assert reading.wait(5)
+    (old_docs / "Gamma").mkdir()
+    if change == "refresh":
+        rescan = threading.Thread(target=mapper.refresh)
+        expected = ["Alpha", "Gamma"]
+    else:
+        settings = (new_docs, 3, "_Review_Needed")
+        rescan = threading.Thread(target=mapper.reconfigure, args=settings)
+        expected = ["Beta"]
+    rescan.start()
+    rescan.join(0.2)
+    waited = rescan.is_alive()
+    go_on.set()
+    worker.join(5)
+    rescan.join(5)
+
+    assert waited
+    assert mapper.get_taxonomy() == expected

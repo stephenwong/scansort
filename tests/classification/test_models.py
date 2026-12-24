@@ -58,6 +58,19 @@ def test_sanitize_date():
     assert sanitize_date("2026-09-01") == "260901"
 
 
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("２６０９０１", "260901"),
+        ("２０２６－０９－０１", "260901"),
+        ("٢٦٠٩٠١", "260901"),
+        ("26090²", "260902"),
+    ],
+)
+def test_sanitize_date_returns_ascii_digits(typed: str, expected: str):
+    assert sanitize_date(typed) == expected
+
+
 def test_sanitize_date_rejects_impossible_calendar_dates():
     today = sydney_now().strftime("%y%m%d")
     assert sanitize_date("260932") == today  # day 32
@@ -116,6 +129,20 @@ def test_sanitizers_numeric_types():
 def test_sanitize_description_null_bytes_and_control_chars():
     dirty = "Invoice\x00\x01\x1f\x7f_2026\tSpecial"
     assert sanitize_description(dirty) == "Invoice_2026_Special"
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Driver's licence", "Drivers_Licence"),
+        ("Driver\u2019s licence", "Drivers_Licence"),
+        ("Invoice \u2013 March 2026", "Invoice_March_2026"),
+        ("\u201cFinal\u201d notice", "Final_Notice"),
+        ("\u2014", "Scanned_Document"),
+    ],
+)
+def test_sanitize_description_typographic_characters(title: str, expected: str):
+    assert sanitize_description(title) == expected
 
 
 def test_sanitize_description_truncates_on_word_boundaries():
@@ -184,6 +211,13 @@ def test_gemini_classification_response_schema_decoupling():
     assert "prompt_tokens" not in fields
     assert "candidates_tokens" not in fields
     assert "estimated_cost_usd" not in fields
+
+
+def test_gemini_must_send_confidence_and_orientation():
+    from scansort.classification.models import GeminiClassificationResponse
+
+    required = GeminiClassificationResponse.model_json_schema()["required"]
+    assert {"confidence", "orientation_correction"} <= set(required)
 
 
 def test_document_classification_telemetry_fields():

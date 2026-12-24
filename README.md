@@ -33,23 +33,27 @@ You scan a document. ScanSort picks it up, waits for the scanner to finish writi
 - 📖 **Reads your documents** — Gemini AI examines the full content of each scan (text, logos, layouts) and picks the best folder from your existing directory structure.
 - 🌳 **Uses your folder structure** — ScanSort discovers your real Documents hierarchy and matches scans to the deepest, most specific subfolder. No setup or folder configuration required.
 - ✈️ **Event & trip awareness** — Folders like `2026 Sydney Marathon` or `Tokyo Trip 2025` are recognised automatically. ScanSort cross-references document dates and locations against event timing to route related receipts, tickets, and invoices correctly.
-- 💡 **Keyword hints** — Optionally provide a `folder_hints.json` file to help the AI with ambiguous folder names (see [Folder Hints](#folder-hints) below).
-- 🧠 **Self-improving memory (RAG)** — Every filing teaches ScanSort: past filings are retrieved as few-shot examples for the next classification, so repeat bills file correctly after a single correction. Fully local (no new cloud calls, nothing leaves your machine); disable anytime with `scansort config --rag-memory disable` or the Settings dialog toggle.
+- 💡 **Keyword hints** — Optionally provide a `folder_hints.json` file to help the AI with ambiguous folder names (see [Folder Hints](#-folder-hints) below).
+- 🧠 **Self-improving memory (RAG)** — Every filing teaches ScanSort: past filings are retrieved as few-shot examples for the next classification, so repeat bills file correctly after a single correction. See [Filing memory](#-filing-memory) below; disable anytime with `scansort config --rag-memory disable` or the Settings dialog toggle.
 - 🎯 **Confidence gating** — Documents below 70% classification confidence go to `_Review_Needed` instead of being misfiled.
 
 #### 🧠 Filing memory
 
-ScanSort remembers your past filings on this computer and uses them as examples for the next classification. Nothing leaves your machine — no new cloud calls, no uploads.
+ScanSort remembers your past filings on this computer and uses them as examples for the next classification. The memory and its search stay on this computer; up to three matching examples, each a folder name and a short summary, are added to the request that goes to Gemini.
 
 ```bash
 scansort memory                    # overview: status, examples learned, calibration
-scansort memory --list -n 20       # newest learned examples
+scansort memory --list -n 20       # newest learned examples (-n 0 lists all)
 scansort memory --forget-folder "Finances/Utilities"  # forget one folder
 scansort memory --rebuild          # re-index filing history
 scansort memory --clear            # forget everything (re-learns from history unless memory is off)
 ```
 
 Manage it from the tray (**Filing Memory...**) or **Settings → Filing Memory** (live count + **Clear Memory...**). Clearing only deletes the learned index — ScanSort re-learns from filing history on the next scan unless memory is turned off.
+
+- **Forget:** The **Forget Selected** button in the window forgets one example; `--forget-folder` forgets all examples of a folder. Forgotten examples come back only if you clear or rebuild the memory.
+- **Rebuild:** A rebuild replaces the examples only when it succeeds: if the history is missing or cannot be read, they are kept. It is refused while memory is turned off.
+- **Waiting scans:** Scans that wait for review are never learned.
 
 ---
 
@@ -67,12 +71,12 @@ Manage it from the tray (**Filing Memory...**) or **Settings → Filing Memory**
 ### 🖥️ Desktop Integration
 
 - 🔲 **System tray app** — Runs quietly in your notification area. Pause/resume monitoring, undo moves, browse your folder taxonomy, open settings, and check for updates — all from the tray icon.
-- 🖱️ **Windows Explorer context menu** — Right-click any PDF or image in Windows Explorer $\rightarrow$ **"File with ScanSort"** to file digital downloads (Amazon invoices, flight tickets, emailed statements) directly without moving them into a scanner folder.
-- ⚡ **Direct CLI filing** — Run `scansort file <path>` to process documents in-place or preserve originals with `--copy`.
-- 🎯 **Drop Zone & Quick Filer** — Access a minimalist desktop Drop Zone from the system tray or settings window to drag, paste, or select documents for instant filing.
+- 🖱️ **Windows Explorer context menu** — Right-click any PDF or image in Windows Explorer → **"File with ScanSort"** to file digital downloads (Amazon invoices, flight tickets, emailed statements) directly without moving them into a scanner folder. Windows offers the entry for at most 15 selected files; for more, use **File Document(s)...** in the tray menu or pass several paths to `scansort file`.
+- ⚡ **Direct CLI filing** — Run `scansort file <path>` to file documents without the drop folder; `--copy` keeps the originals.
+- 🎯 **Drop Zone & Quick Filer** — Access a minimalist desktop Drop Zone from the system tray or settings window to select documents, or paste their paths, for instant filing.
 - ⚙️ **Settings dialog** — A visual settings window to configure folders, pick your Gemini model, manage your API key securely, toggle auto-start and Explorer context menu, and explore your folder tree with a built-in folder picker. Changes apply instantly to the running watcher.
-- 🔔 **Windows notifications** — Native toast notifications tell you when a document is filed (click to open the folder), when something fails (with a "View Logs" button), or when an update is available.
-- 🚀 **Auto-start on login** — Optionally launches at boot via Windows Registry so your scans are always filed, even if you forget to open the app.
+- 🔔 **Windows notifications** — Native toast notifications tell you when a document is filed or recognised as a duplicate (click to open the folder), when something fails (with a "View Logs" button), or when an update is available.
+- 🚀 **Auto-start on login** — Optionally starts when you log in, so your scans are always filed, even if you forget to open the app. If a folder is on a drive that is not connected yet, ScanSort tells you and waits up to ten minutes for it.
 
 <p align="center">
   <img src="docs/images/tray-menu.png" alt="System tray menu">
@@ -84,9 +88,9 @@ Manage it from the tray (**Filing Memory...**) or **Settings → Filing Memory**
 
 - 🛡️ **Never loses files** — All moves are atomic with automatic collision resolution. If `260901_Electricity_Bill.pdf` already exists, ScanSort creates `260901_Electricity_Bill_1.pdf`.
 - 🔁 **Duplicate detection** — SHA-256 hashing catches re-scans before they hit the AI, saving API quota and avoiding duplicates.
-- ↩️ **Undo support** — Misplaced a document? Undo from the tray menu or command line. Run it multiple times to roll back successive filings.
-- ⏳ **Scan stability** — Waits for your scanner to finish writing before processing, so multi-page and slow scans are never partially filed.
-- 📥 **Catches up on startup** — Files that arrived while the app was closed are automatically processed when monitoring starts.
+- ↩️ **Undo support** — Misplaced a document? Undo from the tray menu or command line. Run it multiple times to roll back successive filings. If the original folder cannot be reached, for example on an unplugged USB stick, the document goes to your drop folder.
+- ⏳ **Scan stability** — Waits for your scanner to finish writing and to close the file before processing, so multi-page and slow scans are never partially filed.
+- 📥 **Catches up on startup** — Files that arrived while the app was closed are automatically processed when monitoring starts. A scan that was interrupted because the drop folder was out of reach is filed once the folder is back.
 - 🔐 **Secure API key storage** — Your Gemini key is stored in the OS credential vault (Windows Credential Manager), never in a config file.
 
 ---
@@ -96,7 +100,8 @@ Manage it from the tray (**Filing Memory...**) or **Settings → Filing Memory**
 - 📝 **Standardised filenames** — Every document becomes `YYMMDD_Description.pdf` (e.g. `260901_Origin_Energy_Electricity_Bill.pdf`).
 - 🔎 **Windows Search indexing** — Embeds title, summary, and keywords as PDF metadata so documents appear in Windows Start Menu and Explorer searches.
 - 🔤 **Searchable OCR text layer** — Optionally embed an invisible text layer (`--ocr enable`) so every page is Ctrl+F-able, not just metadata-tagged. The standalone Windows build bundles Tesseract, so no extra installation is needed.
-- 🗄️ **OCR backfill for existing archives** — Retrofit text layers into already-filed PDFs in place with `scansort ocr-backfill`, preserving DocInfo and XMP metadata. Right-click any PDF in Explorer and choose **"Make searchable with ScanSort"**.
+- 🗄️ **OCR backfill for existing archives** — Retrofit text layers into already-filed PDFs in place with `scansort ocr-backfill`, preserving DocInfo and XMP metadata. Right-click any PDF in Explorer and choose **"Make searchable with ScanSort"**. The limit of 15 selected files applies here too; for more, pass several paths to `scansort ocr-backfill`.
+- ✍️ **Signed and protected PDFs** — Digitally signed PDFs are filed exactly as they are, so the signature stays valid; they get no embedded title, rotation, or text layer. PDFs that open without a password but restrict copying or printing lose those restrictions when they are filed or made searchable, and ScanSort tells you so. PDFs that need a password are never changed.
 - 🔄 **Auto page orientation** — Corrects sideways and upside-down pages automatically.
 - 🖼️ **Image support** — JPEGs, PNGs, and multi-page TIFFs are converted to searchable PDFs before filing.
 
@@ -146,8 +151,10 @@ For running from source:
 ```bash
 git clone https://github.com/stephenwong/scansort.git
 cd scansort
-uv sync
+uv sync --all-extras
 ```
+
+`--all-extras` includes the `windows` extra, which ScanSort needs to show notifications on Windows. A later plain `uv sync` removes it again.
 
 ### First Run
 
@@ -156,6 +163,8 @@ uv sync
 uv run scansort watch
 ```
 This starts ScanSort with the system tray icon. Right-click it and choose **Settings...** to set your folders and API key.
+
+> **Linux:** On many desktops the tray icon has no menu; ScanSort then writes a warning to the log. Use Option B for the settings, `scansort review` for the review queue, and `scansort undo` to reverse a filing. `Ctrl+C` ends `scansort watch`.
 
 **Option B — Command line:**
 ```bash
@@ -174,12 +183,12 @@ uv run scansort watch
 
 ## ⚙️ Configuration
 
-All settings can be changed via the **Settings dialog** (tray → Settings...) or via the CLI. Configuration is stored in `%APPDATA%\ScanSort\config.json`.
+The most common settings are in the **Settings dialog** (tray → Settings...); every setting can be changed with `scansort config`. Configuration is stored in `%APPDATA%\ScanSort\config.json`.
 
 | Setting | CLI Flag | Description | Default |
 | :--- | :--- | :--- | :--- |
-| Watch folder | `--watch-folder` | Scanner output directory to monitor | `%USERPROFILE%\Scans\Inbox` |
-| Documents folder | `--documents-folder` | Root of your filing destination | `%USERPROFILE%\Documents` |
+| Watch folder | `--watch-folder` | Scanner output directory to monitor. Only one user account on one computer may watch a folder; otherwise a scan can be filed twice | `%USERPROFILE%\Scans\Inbox` |
+| Documents folder | `--documents-folder` | Root of your filing destination | The Documents folder that Windows reports, also when OneDrive has moved it (elsewhere `~/Documents`) |
 | Gemini model | `--gemini-model` | AI model for classification | `gemini-3.5-flash-lite` |
 | API key | `--set-key` | Stored in OS credential vault | — |
 | Auto-start | `--autostart enable/disable` | Launch on login | Disabled |
@@ -187,13 +196,17 @@ All settings can be changed via the **Settings dialog** (tray → Settings...) o
 | OCR text layer | `--ocr enable/disable` | Embed a searchable text layer in new scans | Disabled |
 | Filing memory | `--rag-memory enable/disable` | Retrieve past filings as classification examples (Settings → Filing Memory) | Enabled |
 | OCR context menu | `--ocr-menu enable/disable` | Explorer right-click "Make searchable with ScanSort" (PDF only) | Disabled |
-| Dry-run | `--dry-run enable/disable` | Preview without moving files | Disabled |
+| Dry-run | `--dry-run enable/disable` | Preview without moving files, also with "File with ScanSort", which then shows the planned destination; Undo, Review, and the Taxonomy Doctor change nothing either | Disabled |
 | Auto-update | `--auto-update enable/disable` | Check for updates on launch | Enabled |
-| Max folder depth | `--max-depth` | How deep to scan taxonomy (1–10) | 10 |
-| Fallback folder | `--fallback-folder` | Where unclassified docs go | `_Review_Needed` |
-| Mirror CSV | `--mirror-csv enable/disable` | Copy audit CSV to Documents | Disabled |
+| Max folder depth | `--max-depth` | How deep to scan taxonomy (1–10) | 3 |
+| Fallback folder | `--fallback-folder` | Where unclassified, blank, and failed scans wait for review; duplicates are set aside in its `Duplicates` subfolder | `_Review_Needed` |
+| Mirror CSV | `--mirror-csv enable/disable` | Copy audit CSV to Documents; a new copy starts with all earlier filings | Disabled |
 
 View current settings: `uv run scansort config --show`
+
+- **Folder depth:** Folders below the maximum depth are not offered to the AI. To include deeper folders, run `scansort config --max-depth N` and restart ScanSort.
+- **Folder paths:** `~` and environment variables such as `%USERPROFILE%` are expanded. In `config.json` and in the Settings dialog a folder must be a full path. `scansort config` creates a new folder at once and saves nothing if that fails.
+- **Damaged `config.json`:** If the file cannot be read, is a link to a missing file, or holds an invalid value, every command that needs the settings stops with a message and leaves the file unchanged. Correct the file, or replace an invalid value with the matching `scansort config` command.
 
 ---
 
@@ -212,15 +225,15 @@ View current settings: `uv run scansort config --show`
 | `scansort config --ocr enable` | Embed searchable OCR text layers in new scans |
 | `scansort config --ocr-menu enable` | Enable Explorer right-click "Make searchable with ScanSort" |
 | `scansort ocr-backfill` | Retrofit text layers into all filed PDFs (in place) |
-| `scansort ocr-backfill --dry-run` | List PDFs that would be made searchable |
-| `scansort ocr-backfill --limit 25` | Backfill at most 25 PDFs this run |
+| `scansort ocr-backfill --dry-run` | List PDFs that would be made searchable, and damaged ones that would move to `_Review_Needed` |
+| `scansort ocr-backfill --limit 25` | Stop after 25 PDFs were made searchable (or moved to review) |
 | `scansort ocr-backfill path\to\file.pdf` | Make a single PDF searchable (used by the right-click menu) |
 | `scansort review` | Interactively review & file documents in `_Review_Needed` |
 | `scansort review --gui` | Open the graphical review dialog |
 | `scansort review --cli` | Review unfiled scans in the terminal |
 | `scansort review --limit 10` | Limit review session to first 10 documents |
-| `scansort undo` | Reverse the last filing (repeatable) |
-| `scansort --dry-run undo` | Preview the reversal without moving files |
+| `scansort undo` | Reverse the last filing (repeatable); a document filed from the review queue returns to `_Review_Needed` |
+| `scansort --dry-run undo` | Show which document would be moved back, and where to, without moving it |
 | `scansort rescan` | Refresh & display folder taxonomy |
 | `scansort rescan --doctor` | Analyze folder health (near-duplicates, ghosts, catch-alls, review themes) |
 | `scansort rescan --doctor --json` | Machine-readable Taxonomy Doctor report |
@@ -229,14 +242,30 @@ View current settings: `uv run scansort config --show`
 | `scansort stats` | View filing totals & API cost summary |
 | `scansort memory` | Inspect and control filing memory (`--list`, `--forget-folder`, `--clear`, `--rebuild`) |
 | `scansort logs` | View recent log entries |
-| `scansort logs -f` | Stream logs in real-time |
+| `scansort logs -f` | Show the last 50 log lines, then stream new ones (`-n N` changes the number) |
 | `scansort check-update` | Check for new versions |
 | `scansort help <command>` | Help for any subcommand |
 | `scansort --verbose watch` | Enable debug-level logging |
 
-> **Notes:** `scansort review --limit N` applies to the `--cli` session; the GUI always shows the full queue. `scansort history` and `scansort stats` exit non-zero when the audit log cannot be read. `scansort config --set` must be used alone (it is rejected when combined with other mutation flags), and unrecognised `config.json` keys are logged and ignored. Manually filing a document from the review queue re-checks its SHA-256 against history and asks you to confirm before filing content that has already been filed; declining moves it to `_Review_Needed/Duplicates/`. Filter reviewed filings with `scansort history --status REVIEWED`. `scansort rescan --doctor` is read-only: it reports near-duplicate folders, ghost folders (no recent filings), over-broad catch-alls, and recurring review themes. Apply suggestions from **Settings → Taxonomy Doctor Findings** (or the tray's "Taxonomy Doctor..." item) with 1-click Approve; nothing is created, merged, or deleted without your confirmation, and every change stays strictly inside your Documents root. Approving a proposed new folder also saves its detected keywords as classification hints for future scans.
+> **Notes:**
+>
+> - **Review queue:** `scansort review --limit N` applies to the `--cli` session; the GUI always shows the full queue. Dates in review are always read year first, for example `260901` or `2026-09-01`; other forms, such as `01/09/2026`, are refused.
+> - **Duplicates in review:** Manually filing a document from the review queue re-checks its SHA-256 against history and asks you to confirm before filing content that has already been filed; declining moves it to `_Review_Needed/Duplicates/`, and Ctrl+C at this question changes nothing.
+> - **History filters:** Filter reviewed filings with `scansort history --status REVIEWED`, and scans dismissed from the queue with `--status DISMISSED`. Filings that got a number because their name was taken have the status `COLLISION_RENAMED`, not `SUCCESS`.
+> - **Exit codes:** `scansort history` and `scansort stats` exit non-zero when the audit log cannot be read. `scansort rescan` and `scansort review` do so when the Documents folder cannot be reached, for example because its drive is not connected; `scansort rescan` also when the folder cannot be listed. `scansort memory --list` does so when the filing memory cannot be read.
+> - **Success rate:** `scansort stats` shows the share of scans that were filed without a stop in the review folder. Undone, reviewed, merged, and backfilled documents are not counted as additional scans.
+> - **Settings:** `scansort config --set` changes one setting per command (it is rejected when repeated or combined with other mutation flags), and unrecognised `config.json` keys are logged and ignored. A running ScanSort uses settings changed with `scansort config` only after a restart.
+> - **OCR backfill:** `scansort ocr-backfill` moves a PDF from your Documents folder to `_Review_Needed` when it is damaged, or when Tesseract fails on it or needs too long for a page. Password-protected PDFs, files outside the Documents folder, files that another program saves while the command replaces them, and files that could not be read or written because of a disk error stay where they are. The command exits non-zero when a PDF failed, when the Documents folder is missing, or when Tesseract or its language data cannot be used.
+> - **Taxonomy Doctor:** `scansort rescan --doctor` is read-only: it reports near-duplicate folders, ghost folders (no recent filings), over-broad catch-alls, and recurring review themes.
+>   - Apply suggestions from **Settings → Taxonomy Doctor Findings** (or the tray's "Taxonomy Doctor..." item) with 1-click Approve; nothing is created, merged, or deleted without your confirmation, and every change stays strictly inside your Documents root.
+>   - Approving a proposed new folder also saves its detected keywords as classification hints for future scans, and merging a folder moves its hints and learned examples to the folder that is kept.
+> - **Program folders:** Folders that programs create directly in Documents, such as `Zoom`, `Adobe`, or `My Games`, are never offered as destinations; folders with the same name further down, such as `Subscriptions/Adobe`, are.
 
 > **Tip:** The packaged `ScanSort.exe` works the same way — just replace `scansort` with `ScanSort.exe` in the commands above. When launched from a terminal, CLI output appears there; when launched by double-click or auto-start, it runs silently in the tray.
+>
+> - **Questions:** `ScanSort.exe` cannot ask questions in a terminal. Clear the filing memory with **Clear Memory...** in the Settings window instead of `memory --clear`, and review scans with `ScanSort.exe review --gui` instead of `review --cli`.
+> - **Output to a file:** Output can be redirected, for example `ScanSort.exe history --json > history.json`.
+> - **Closing the terminal:** You may close the terminal while the tray app runs.
 
 ---
 
@@ -252,7 +281,7 @@ If some of your folder names are ambiguous, you can help the AI with a `folder_h
 }
 ```
 
-These keywords are injected into the AI classification prompt to improve accuracy. You can edit this file manually, or let ScanSort learn them automatically: whenever you file a document using the Review Dialog (`scansort review`), you can teach ScanSort a new keyword hint in one step.
+These keywords are injected into the AI classification prompt to improve accuracy. You can edit this file manually, or let ScanSort learn them automatically: whenever you file a document using the Review Dialog (`scansort review`), you can teach ScanSort a new keyword hint in one step. While the file contains a typing error, ScanSort works without hints and adds no new ones, so your own entries are never overwritten.
 
 Event and trip folders (conferences, vacations, marathons) generally don't need hints — ScanSort recognises them automatically from dates and context.
 
@@ -276,7 +305,12 @@ Example: `260901_Origin_Energy_Electricity_Bill.pdf`
 
 ## 🔄 Automatic Updates
 
-Standalone Windows builds check for updates from GitHub Releases on each launch. When a new version is found, it downloads, verifies, and installs automatically with a rollback-safe swap — no admin rights needed. A toast notification lets you know when an update is applied.
+Standalone Windows builds check for updates from GitHub Releases on each launch. When a new version is found, ScanSort downloads and verifies it, then restarts to install it with a rollback-safe swap — no admin rights needed. Notifications tell you when the download starts and when the update is installed.
+
+- **Monitoring starts after the download.** Scans that arrive meanwhile are filed afterwards. A download that takes longer than 10 minutes is stopped and tried again at the next launch.
+- **Your own files stay.** Everything else in the ScanSort folder, such as a scan inbox or added OCR language files, is kept.
+- **Starts with one-off options do not update.** With `--dry-run`, `--watch-folder`, or `--documents-root` no update is installed, because the restart would lose these options.
+- **If an update cannot be installed,** the old version starts again, tells you so, and tries that version again after 7 days. If ScanSort cannot be started again after an update, a notification says so.
 
 Disable with `scansort config --auto-update disable`, or check manually with `scansort check-update`.
 
@@ -314,7 +348,7 @@ scansort/
 │   ├── ui/                # System tray, review dialog, settings dialog, icon generator
 │   └── updater/           # GitHub Releases self-update engine
 ├── tests/                 # Pytest test suite (mirrors package structure)
-├── working-docs/          # PRD and working documentation
+├── docs/images/           # Pictures for this README
 ├── pyproject.toml         # Project config (uv, ruff, pytest-cov)
 └── scansort.spec          # PyInstaller build spec
 ```
@@ -325,8 +359,8 @@ scansort/
 | :--- | :--- |
 | [google-genai](https://pypi.org/project/google-genai/) | Multimodal Gemini AI client for document classification |
 | [watchfiles](https://pypi.org/project/watchfiles/) | Rust-powered filesystem watcher (wraps `notify` crate) |
-| [pikepdf](https://pypi.org/project/pikepdf/) | Fast PDF page rotation, XMP/DocInfo metadata embedding, and preview slicing |
-| [pypdf](https://pypi.org/project/pypdf/) | PDF text extraction, blank-page inspection, and OCR text-layer embedding |
+| [pikepdf](https://pypi.org/project/pikepdf/) | Fast PDF page rotation, XMP/DocInfo metadata embedding, preview slicing, and decoding of the pictures in scanned pages |
+| [pypdf](https://pypi.org/project/pypdf/) | PDF text extraction, blank-page inspection, page assembly for converted images, and OCR text-layer embedding |
 | [img2pdf](https://pypi.org/project/img2pdf/) / [Pillow](https://pypi.org/project/pillow/) | Lossless image-to-PDF conversion |
 | [pystray](https://pypi.org/project/pystray/) | Cross-platform system tray integration |
 | [pydantic](https://pypi.org/project/pydantic/) | Configuration validation and structured AI response models |

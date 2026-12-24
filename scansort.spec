@@ -68,18 +68,17 @@ datas += collect_data_files("tzdata")
 
 # Bundle the Tesseract OCR engine alongside the executable so OCR works
 # out-of-the-box in release builds (tesseract is an Apache-2.0 system binary).
-binaries = []
-upx_exclude = []
+# COLLECT copies DATA entries unchanged. As Analysis binaries, the DLLs would be
+# collected a second time at the top level, where they replace Python's own DLLs
+# of the same name, and UPX would compress them.
+tesseract_files = []
 _tesseract_dir = Path(
     os.environ.get("TESSERACT_DIR", r"C:\Program Files\Tesseract-OCR")
 )
 if _tesseract_dir.is_dir():
-    upx_exclude.append("tesseract/*")
-    _tesseract_exe = _tesseract_dir / "tesseract.exe"
-    if _tesseract_exe.is_file():
-        binaries.append((str(_tesseract_exe), "tesseract"))
-    for _dll in _tesseract_dir.glob("*.dll"):
-        binaries.append((str(_dll), "tesseract"))
+    for _file in (_tesseract_dir / "tesseract.exe", *_tesseract_dir.glob("*.dll")):
+        if _file.is_file():
+            tesseract_files.append((f"tesseract/{_file.name}", str(_file), "DATA"))
     for _lang in ("eng.traineddata", "osd.traineddata"):
         _data_file = _tesseract_dir / "tessdata" / _lang
         if _data_file.is_file():
@@ -117,11 +116,14 @@ hiddenimports = [
     "winrt.windows.ui.notifications",
 ]
 hiddenimports += collect_submodules("pystray")
+# Many scansort modules are imported by name at run time (importlib), which
+# PyInstaller cannot see; without this line the packaged app cannot start.
+hiddenimports += collect_submodules("scansort")
 
 a = Analysis(
     ["scansort/__main__.py"],
     pathex=[],
-    binaries=binaries,
+    binaries=[],
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
@@ -159,8 +161,8 @@ coll = COLLECT(
     a.binaries,
     a.zipfiles,
     a.datas,
+    tesseract_files,
     strip=False,
     upx=True,
-    upx_exclude=upx_exclude,
     name="ScanSort",
 )

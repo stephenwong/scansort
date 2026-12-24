@@ -77,11 +77,13 @@ def test_log_classification_event_collapses_newlines(caplog):
     from scansort.classification.models import DocumentClassification
     from scansort.logging.gemini_logger import log_classification_event
 
+    secret = "AIzaSySuperSecretKey1234567890abcdef"
     classification = DocumentClassification(
         document_date="260901",
         description="Doc",
         target_folder="Utilities",
         confidence=0.9,
+        document_type=f"Bill\n2026-09-12 ERROR scansort: FORGED {secret}",
     )
 
     with caplog.at_level(_logging.INFO):
@@ -94,6 +96,8 @@ def test_log_classification_event_collapses_newlines(caplog):
         )
 
     assert "ok\n" not in caplog.text
+    assert all("\n" not in record.getMessage() for record in caplog.records)
+    assert secret not in caplog.text
 
 
 def test_log_classification_event_never_queries_keyring_vault(caplog, monkeypatch):
@@ -123,3 +127,29 @@ def test_log_classification_event_never_queries_keyring_vault(caplog, monkeypatc
 
     assert secret not in caplog.text
     assert "[REDACTED_GEMINI_KEY]" in caplog.text
+
+
+def test_log_classification_event_redacts_the_key_in_use(caplog):
+    """Only its value can identify a key that lacks the usual prefix."""
+    secret = "0123456789-proxy-key-abcdef"
+    classification = DocumentClassification(
+        document_date="260901",
+        description="Doc",
+        target_folder="Utilities",
+        confidence=0.9,
+        folder_reasoning=f"reason mentioning {secret}",
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        log_classification_event(
+            file_name=f"scan {secret}.pdf",
+            model="gemini-3.5-flash-lite",
+            latency_seconds=0.5,
+            classification=classification,
+            routing_rationale=f"routed despite {secret}",
+            raw_response_text=f'{{"debug": "{secret}"}}',
+            api_key=secret,
+        )
+
+    assert len(caplog.records) == 4
+    assert secret not in caplog.text

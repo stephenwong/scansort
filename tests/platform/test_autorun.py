@@ -4,11 +4,18 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from scansort.platform.autorun import (
+    RUN_KEY_NAME,
+    WIN_APPROVED_SUBKEY,
+    WIN_REG_SUBKEY,
     _get_linux_autostart_path,
     disable_autorun,
     enable_autorun,
     is_autorun_enabled,
+    registered_autorun_command,
+    renew_integrations,
 )
 
 
@@ -38,6 +45,7 @@ def test_autorun_windows(monkeypatch):
     mock_key = MagicMock()
     # winreg keys return themselves as context managers; mirror that here.
     mock_winreg.OpenKey.return_value.__enter__.return_value = mock_key
+    mock_winreg.CreateKeyEx.return_value.__enter__.return_value = mock_key
     mock_winreg.QueryValueEx.return_value = (
         '"C:\\Programs\\ScanSort.exe" watch --minimized',
         1,
@@ -235,3 +243,83 @@ def test_autorun_linux_disable_missing_file(tmp_path: Path, monkeypatch):
         "scansort.platform.autorun._get_linux_autostart_path", return_value=desktop_file
     ):
         assert disable_autorun() is True
+
+
+def test_autorun_windows_creates_a_missing_run_key(fake_registry):
+    assert enable_autorun("C:\\ScanSort.exe") is True
+    assert is_autorun_enabled() is True
+    assert registered_autorun_command() == '"C:\\ScanSort.exe" watch --minimized'
+
+
+def test_autorun_windows_follows_the_switch_in_task_manager(fake_registry):
+    enable_autorun("C:\\ScanSort.exe")
+    states = fake_registry.keys.setdefault(WIN_APPROVED_SUBKEY, {})
+    states[RUN_KEY_NAME] = bytes([2] + [0] * 11)
+    assert is_autorun_enabled() is True
+
+    states[RUN_KEY_NAME] = bytes([3] + [0] * 11)
+    assert is_autorun_enabled() is False
+
+    # Enabling it in ScanSort has to undo the switch, or Windows starts nothing.
+    assert enable_autorun("C:\\ScanSort.exe") is True
+    assert RUN_KEY_NAME not in states
+    assert is_autorun_enabled() is True
+
+
+@pytest.mark.parametrize(
+    ("installed", "expected"),
+    [
+        (("python.exe", "pythonw.exe"), "pythonw.exe"),
+        (("python.exe",), "python.exe"),
+    ],
+)
+def test_autorun_windows_source_install_opens_no_console_window(
+    tmp_path: Path, monkeypatch, fake_registry, installed, expected
+):
+    for name in installed:
+        (tmp_path / name).touch()
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
+
+    assert enable_autorun() is True
+    command = fake_registry.keys[WIN_REG_SUBKEY][RUN_KEY_NAME]
+    assert command == f'"{tmp_path / expected}" -P -m scansort watch --minimized'
+
+
+@pytest.mark.parametrize(
+    ("on", "off"),
+    [
+        ("Hidden=false", "Hidden=true"),
+        ("X-GNOME-Autostart-enabled=true", "X-GNOME-Autostart-enabled=false"),
+    ],
+)
+def test_autorun_linux_entry_switched_off_by_the_desktop_is_not_enabled(
+    monkeypatch, on, off
+):
+    monkeypatch.setattr("sys.platform", "linux")
+    assert enable_autorun("/usr/bin/scansort") is True
+    assert is_autorun_enabled() is True
+
+    desktop_file = _get_linux_autostart_path()
+    content = desktop_file.read_text(encoding="utf-8")
+    assert on in content
+    desktop_file.write_text(content.replace(on, off), encoding="utf-8")
+    assert is_autorun_enabled() is False
+
+    assert enable_autorun("/usr/bin/scansort") is True
+    assert is_autorun_enabled() is True
+
+
+def test_renewal_leaves_an_entry_alone_that_task_manager_switched_off(
+    monkeypatch, fake_registry
+):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    old_command = '"C:\\Old\\ScanSort.exe" watch --minimized'
+    states = {RUN_KEY_NAME: bytes([3] + [0] * 11)}
+    fake_registry.keys[WIN_REG_SUBKEY] = {RUN_KEY_NAME: old_command}
+    fake_registry.keys[WIN_APPROVED_SUBKEY] = states
+
+    renew_integrations()
+
+    assert fake_registry.written == []
+    assert RUN_KEY_NAME in states

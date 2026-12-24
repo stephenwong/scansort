@@ -21,8 +21,13 @@ MAX_CLASSIFICATION_PDF_BYTES: int = 10 * 1024 * 1024  # 10 MiB
 # Conservative local blank-page pre-check thresholds.
 BLANK_MAX_TEXT_CHARS: int = 15
 BLANK_MIN_PAGE_DIMENSION: int = 400
-BLANK_MAX_DARK_PIXEL_RATIO: float = 0.002
-BLANK_MAX_STDDEV: float = 4.0
+BLANK_MAX_DARK_PIXEL_RATIO: float = 0.0005
+BLANK_MAX_STDDEV: float = 1.5
+
+# pypdf refuses pictures above 75 MB by default, which is a colour page of 18.75
+# megapixels; this is enough for A3 in colour at 600 dpi.
+PDF_IMAGE_DECODE_LIMIT_BYTES: int = 300_000_000
+
 DEFAULT_MAX_FOLDER_DEPTH: int = 3
 
 DEFAULT_IGNORED_FOLDERS: set[str] = {
@@ -58,11 +63,12 @@ MAX_DESCRIPTION_LENGTH: int = 60
 MAX_MEMORY_EXAMPLES: int = 3
 MEMORY_EXAMPLE_SUMMARY_CHARS: int = 80
 MEMORY_VECTOR_DIM: int = 512
-MEMORY_QUERY_MAX_CHARS: int = 2000
+MEMORY_QUERY_MAX_CHARS: int = 400
 MEMORY_MIN_QUERY_CHARS: int = 25
-# Measured separation on hashed lexical vectors: repeat bills sharing vendor
-# words score >= 0.25 while unrelated documents score <= 0.08.
-MEMORY_MIN_SIMILARITY: float = 0.20
+# Measured with the text of a page against stored one-sentence summaries: the next
+# document of the same sender scores 0.38 or more, unrelated ones mostly below 0.25
+# and in single cases up to 0.33.
+MEMORY_MIN_SIMILARITY: float = 0.28
 # One-time lazy backfill budget (rows) so large histories never stall the worker.
 MEMORY_BACKFILL_LIMIT: int = 2000
 # Bound on the most-recent vector rows scored per retrieval so the hot path
@@ -83,7 +89,12 @@ STATUS_FAILED: str = "FAILED"
 STATUS_REVIEWED: str = "REVIEWED"
 STATUS_OCR_BACKFILLED: str = "OCR_BACKFILLED"
 STATUS_DOCTOR_MERGED: str = "DOCTOR_MERGED"
-REVERSIBLE_STATUSES: set[str] = {STATUS_SUCCESS, STATUS_COLLISION_RENAMED}
+STATUS_DISMISSED: str = "DISMISSED"
+REVERSIBLE_STATUSES: set[str] = {
+    STATUS_SUCCESS,
+    STATUS_COLLISION_RENAMED,
+    STATUS_REVIEWED,
+}
 FILING_STATUSES: tuple[str, ...] = (
     STATUS_SUCCESS,
     STATUS_DUPLICATE,
@@ -93,7 +104,10 @@ FILING_STATUSES: tuple[str, ...] = (
     STATUS_REVIEWED,
     STATUS_OCR_BACKFILLED,
     STATUS_DOCTOR_MERGED,
+    STATUS_DISMISSED,
 )
+
+DRY_RUN_REFUSAL: str = "Dry-Run Mode is on. No files were changed."
 
 # Taxonomy Doctor (offline folder-health analyzer) tuning.
 DOCTOR_GHOST_MONTHS: int = 6

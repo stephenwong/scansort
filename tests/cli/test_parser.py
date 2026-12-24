@@ -1,7 +1,12 @@
 """Unit tests for scansort.cli.parser module."""
 
+from pathlib import Path
+
+import pytest
+
 from scansort import __version__
 from scansort.cli.parser import build_parser
+from scansort.core import constants
 
 
 def test_build_parser():
@@ -132,3 +137,42 @@ def test_parser_accepts_in_range_bounded_values():
     )
     assert args.max_depth == 5
     assert args.update_check_interval == 7
+
+
+@pytest.mark.parametrize(
+    "status",
+    sorted(
+        value for name, value in vars(constants).items() if name.startswith("STATUS_")
+    ),
+)
+def test_parser_history_accepts_every_status_the_app_writes(status):
+    args = build_parser().parse_args(["history", "--status", status])
+    assert args.status == status
+
+
+@pytest.mark.parametrize("path", ["", "  "])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["watch", "--watch-folder"],
+        ["watch", "--documents-root"],
+        ["config", "--watch-folder"],
+        ["config", "--documents-folder"],
+        ["ocr-backfill"],
+    ],
+)
+def test_parser_rejects_blank_paths(capsys, command, path):
+    """A blank path would mean the current folder."""
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args([*command, path])
+    assert exc.value.code == 2
+    assert "path must not be empty" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("command", "attribute"), [("file", "files"), ("ocr-backfill", "targets")]
+)
+def test_parser_accepts_a_name_with_a_leading_dash(command: str, attribute: str):
+    """The Linux file manager scripts put two dashes before the name."""
+    args = build_parser().parse_args([command, "--", "-scan.pdf"])
+    assert getattr(args, attribute) == [Path("-scan.pdf")]

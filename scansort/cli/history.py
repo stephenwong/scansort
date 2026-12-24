@@ -8,9 +8,14 @@ from pathlib import Path
 from typing import Any
 
 from scansort.cli.args import CliArgs
-from scansort.core.config import get_default_app_dir
-from scansort.core.constants import HISTORY_JSONL_NAME, REVIEW_NEEDED_DIR
-from scansort.core.fs import iter_lines_reversed
+from scansort.core.config import get_default_app_dir, load_config
+from scansort.core.constants import (
+    HISTORY_JSONL_NAME,
+    REVIEW_NEEDED_DIR,
+    STATUS_COLLISION_RENAMED,
+    STATUS_SUCCESS,
+)
+from scansort.core.fs import is_review_folder, iter_lines_reversed
 
 
 def iter_history_records(
@@ -18,7 +23,7 @@ def iter_history_records(
 ) -> Iterator[dict[str, Any]]:
     """Stream parsed dict records from *history_path* (raises ``OSError`` on failure)."""
     try:
-        if not history_path.exists() or history_path.stat().st_size == 0:
+        if history_path.stat().st_size == 0:
             return
     except FileNotFoundError:
         return
@@ -63,16 +68,25 @@ def load_history_records(history_path: Path) -> list[dict[str, Any]] | None:
 
 
 def safe_str(val: Any, default: str = "") -> str:
-    """Return string representation or default if val is None or empty."""
+    """Return *val* as text that can be printed, or default if None or empty."""
     if val is None:
         return default
-    s = str(val).strip()
+    # A file name from an old Linux file system need not be valid Unicode.
+    s = str(val).encode("utf-8", "replace").decode("utf-8").strip()
     return s if s else default
 
 
 def _truncate_column(value: str, width: int) -> str:
     """Ellipsis-truncate *value* so it fits within *width* characters."""
     return value[: width - 3] + "..." if len(value) > width else value
+
+
+def configured_fallback_folder() -> str:
+    """Return the configured review folder, the default when unreadable."""
+    try:
+        return load_config().fallback_folder
+    except ValueError:
+        return REVIEW_NEEDED_DIR
 
 
 def handle_history(parsed: argparse.Namespace) -> int:
@@ -83,7 +97,7 @@ def handle_history(parsed: argparse.Namespace) -> int:
 
     limit = args.limit if args.limit is not None else 20
     clean_status = args.status.strip().upper() if args.status else None
-    query = args.search.strip().lower() if args.search else None
+    query = safe_str(args.search).lower()
 
     records: list[dict[str, Any]] = []
     any_records = False
@@ -106,7 +120,7 @@ def handle_history(parsed: argparse.Namespace) -> int:
         print(f"Error reading history file: {e}", file=sys.stderr)
         return 1
 
-    if not any_records:
+    if not any_records and not args.json:
         print("No filing history found.")
         return 0
 
@@ -121,10 +135,11 @@ def handle_history(parsed: argparse.Namespace) -> int:
     print(
         "================================ ScanSort Filing History ================================"
     )
-    header = f"{'Local Time':<20} {'Status':<12} {'Original File':<22} {'Filed As / Destination':<35}"
+    header = f"{'Local Time':<20} {'Status':<18} {'Original File':<22} {'Filed As / Destination':<35}"
     print(header)
     print("-" * len(header))
 
+    fallback_folder = safe_str(configured_fallback_folder())
     for r in records:
         time_str = (
             safe_str(r.get("local_time")) or safe_str(r.get("timestamp")) or "Unknown"
@@ -142,17 +157,16 @@ def handle_history(parsed: argparse.Namespace) -> int:
             34,
         )
 
-        row = f"{time_str:<20} {status_str:<12} {orig:<22} {dest:<35}"
+        row = f"{time_str:<20} {status_str:<18} {orig:<22} {dest:<35}"
         print(row)
-        summary = safe_str(r.get("summary"))
-        if summary and status_str != "SUCCESS":
-            print(f"  └─ Note: {summary}")
+        note = safe_str(r.get("note")) or safe_str(r.get("summary"))
+        if note and status_str not in (STATUS_SUCCESS, STATUS_COLLISION_RENAMED):
+            print(f"  └─ Note: {note}")
         # Routing rationales live on review-routed records, which are logged as
-        # SUCCESS with a ``_Review_Needed`` destination; gate on the destination
+        # SUCCESS with a review-folder destination; gate on the destination
         # rather than the status so the explanation actually surfaces.
-        dest_folder = safe_str(r.get("destination_folder"))
-        in_review = dest_folder == REVIEW_NEEDED_DIR or dest_folder.startswith(
-            f"{REVIEW_NEEDED_DIR}/"
+        in_review = is_review_folder(
+            safe_str(r.get("destination_folder")), fallback_folder
         )
         rationale = safe_str(r.get("routing_rationale"))
         if rationale and in_review:

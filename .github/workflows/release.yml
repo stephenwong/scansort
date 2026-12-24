@@ -2,8 +2,9 @@ name: Release Standalone Windows Executable
 
 on:
   push:
+    # Only tags that the updater accepts (scansort.updater.feed.parse_version).
     tags:
-      - 'v*.*.*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 jobs:
   build-windows:
@@ -26,9 +27,13 @@ jobs:
         run: uv python install 3.15
 
       - name: Install dependencies & build tools
+        run: uv sync --all-extras
+
+      - name: Check that the tag matches the version
+        shell: pwsh
         run: |
-          uv sync --all-extras
-          uv add --dev pyinstaller
+          $ver = uv run python -c "import scansort; print(scansort.__version__)"
+          if ($env:GITHUB_REF_NAME -ne "v$ver") { throw "Tag $env:GITHUB_REF_NAME does not match version $ver" }
 
       - name: Install Tesseract OCR engine
         shell: pwsh
@@ -64,10 +69,20 @@ jobs:
           & $exe --version
 
       - name: Test compiled binary
+        # A windowed build that crashes keeps an error dialog open.
+        timeout-minutes: 5
         shell: pwsh
         run: |
-          dist\ScanSort\ScanSort.exe --help
-          dist\ScanSort\ScanSort.exe --version
+          # The pipe makes PowerShell wait for a windowed program and set $LASTEXITCODE.
+          dist\ScanSort\ScanSort.exe --version | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "ScanSort.exe --version exited with $LASTEXITCODE" }
+          # The normal start loads far more modules. A file as drop folder ends it with
+          # exit code 1, like a crash, so the message counts. Keep another start after it:
+          # GitHub ends the step with the exit code of the last one.
+          $out = dist\ScanSort\ScanSort.exe watch --dry-run --watch-folder README.md 2>&1 | Out-String
+          if ($out -notmatch "cannot be a regular file") { throw "ScanSort.exe watch does not start: $out" }
+          dist\ScanSort\ScanSort.exe ocr-backfill dist --dry-run | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "ScanSort.exe ocr-backfill exited with $LASTEXITCODE" }
           $ver = (Get-Item dist\ScanSort\ScanSort.exe).VersionInfo.ProductVersion
           Write-Host "Compiled binary ProductVersion: $ver"
           if (-not $ver) { throw "ProductVersion not found in binary metadata" }
@@ -77,10 +92,22 @@ jobs:
         run: |
           Compress-Archive -Path dist\ScanSort\* -DestinationPath ScanSort-${{ github.ref_name }}-windows-x64.zip
 
+      - name: Compare with the latest release
+        id: latest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
+          if ($LASTEXITCODE -ne 0) { throw "Could not read the latest release" }
+          $isLatest = [version]$env:GITHUB_REF_NAME.TrimStart("v") -ge [version]$latest.TrimStart("v")
+          "is_latest=$($isLatest.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3.0.4
         with:
           files: ScanSort-${{ github.ref_name }}-windows-x64.zip
           draft: false
           prerelease: false
+          make_latest: ${{ steps.latest.outputs.is_latest }}
           generate_release_notes: true

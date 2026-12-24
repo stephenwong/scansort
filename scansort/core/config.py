@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 
 _OCR_LANGUAGE_RE = re.compile(r"^[a-z0-9_]+(\+[a-z0-9_]+)*$")
 
+_COINIT_APARTMENTTHREADED = 0x2
+# Ask only where the folder is: an offline folder must not change the answer.
+_KF_FLAG_DONT_VERIFY = 0x4000
+
 
 def normalize_ocr_language(value: Any) -> str:
     """Return a validated Tesseract language code, defaulting when empty.
@@ -69,8 +73,59 @@ def _default_watch_folder() -> Path:
     return Path.home() / "Scans" / "Inbox"
 
 
+def _windows_documents_folder() -> Path | None:
+    """Return the Documents folder Windows reports, or None when it cannot tell.
+
+    OneDrive folder backup, a policy, or the user may have moved it away from
+    the home directory.
+    """
+    import ctypes
+    import uuid
+
+    documents_id = uuid.UUID("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}")
+    guid = (ctypes.c_ubyte * 16).from_buffer_copy(documents_id.bytes_le)
+    found = ctypes.c_wchar_p()
+    try:
+        ole32 = ctypes.windll.ole32
+        com_started = ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED) >= 0
+        try:
+            failed = ctypes.windll.shell32.SHGetKnownFolderPath(
+                ctypes.byref(guid), _KF_FLAG_DONT_VERIFY, None, ctypes.byref(found)
+            )
+            folder = Path(found.value) if not failed and found.value else None
+            ole32.CoTaskMemFree(found)
+        finally:
+            if com_started:
+                ole32.CoUninitialize()
+    except AttributeError, OSError:
+        return None
+    return folder
+
+
 def _default_documents_root() -> Path:
-    return Path.home() / "Documents"
+    folder = _windows_documents_folder() if sys.platform == "win32" else None
+    return folder or Path.home() / "Documents"
+
+
+def resolve_folder(path: Path) -> Path:
+    """Resolve *path*; a folder on an unreachable share is only made absolute."""
+    try:
+        return path.resolve()
+    except OSError:
+        return Path(os.path.abspath(path))
+
+
+def expand_folder(value: Any) -> Path:
+    """Expand environment variables and ``~`` in a folder setting."""
+    return Path(os.path.expanduser(os.path.expandvars(str(value).strip())))
+
+
+def absolute_folder(value: Any) -> Path:
+    """Return the expanded folder; raise ``ValueError`` unless it is a full path."""
+    folder = expand_folder(value)
+    if not folder.is_absolute():
+        raise ValueError(f"folder must be a full path, got '{value}'")
+    return folder
 
 
 def _path_has_file_ancestor(path: Path) -> bool:
@@ -84,7 +139,8 @@ def _path_has_file_ancestor(path: Path) -> bool:
 class AppConfig(BaseModel):
     """Application configuration settings."""
 
-    model_config = ConfigDict(validate_assignment=True)
+    # An API key typed into the wrong field must not be quoted in an error message.
+    model_config = ConfigDict(validate_assignment=True, hide_input_in_errors=True)
 
     watch_folder: Path = Field(default_factory=_default_watch_folder)
     documents_root: Path = Field(default_factory=_default_documents_root)
@@ -99,6 +155,11 @@ class AppConfig(BaseModel):
     ocr_enabled: bool = False
     ocr_language: str = DEFAULT_OCR_LANGUAGE
     rag_memory_enabled: bool = True
+
+    @field_validator("watch_folder", "documents_root", mode="before")
+    @classmethod
+    def validate_folder(cls, v: Any) -> Path:
+        return absolute_folder(v)
 
     @field_validator("ocr_language", mode="before")
     @classmethod
@@ -138,8 +199,8 @@ class AppConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_distinct_roots(self) -> "AppConfig":
-        watch_resolved = self.watch_folder.resolve()
-        docs_resolved = self.documents_root.resolve()
+        watch_resolved = resolve_folder(self.watch_folder)
+        docs_resolved = resolve_folder(self.documents_root)
 
         # Containment in either direction can create ingestion feedback loops.
         if (
@@ -183,39 +244,66 @@ def _format_validation_errors(error: ValidationError) -> str:
     )
 
 
-def load_config(config_path: Path | None = None) -> AppConfig:
+def _defaults_for_unusable_file(path: Path, reason: str, strict: bool) -> AppConfig:
+    """Return the defaults for a damaged config file, or raise when *strict*."""
+    if strict:
+        raise ValueError(
+            f"Config file {path} {reason}. Fix or delete the file before continuing."
+        )
+    logger.warning("Config file at %s %s. Using defaults.", path, reason)
+    return AppConfig()
+
+
+def load_config(
+    config_path: Path | None = None,
+    *,
+    strict: bool = False,
+    overrides: dict[str, Any] | None = None,
+) -> AppConfig:
     """Load configuration from a JSON file, returning defaults if file doesn't exist.
 
-    Unreadable or structurally invalid files (missing, undecodable, non-dict)
-    fall back to defaults. A file that parses but contains semantically invalid
-    settings raises ``ValueError`` naming the offending fields so callers can
-    fail fast instead of silently discarding valid user settings.
+    An existing file that is unreadable or structurally invalid (undecodable,
+    not JSON, non-dict) falls back to defaults, unless ``strict`` is set. A file
+    that parses but contains semantically invalid settings always raises
+    ``ValueError`` naming the offending fields so callers can fail fast instead
+    of silently discarding valid user settings.
+
+    Args:
+        config_path: Optional custom path to config.json.
+        strict: Raise for a damaged file as well. Callers that save the result
+            need this, or the defaults replace the user's settings. They report
+            the error themselves, so it is not logged here.
+        overrides: Settings that replace the stored values before validation, so
+            that an invalid stored value can be corrected.
 
     Raises:
-        ValueError: If the file parses as JSON but fails model validation.
+        ValueError: If the settings fail model validation or, with ``strict``,
+            if the file cannot be read or parsed. The error blames the file,
+            unless one of the *overrides* is invalid.
     """
     path = config_path or get_default_config_path()
     if not path.exists():
+        if path.is_symlink():
+            return _defaults_for_unusable_file(
+                path, "is a link to a missing file", strict
+            )
         logger.info("Config file not found at %s, using defaults.", path)
-        return AppConfig()
+        return AppConfig(**(overrides or {}))
 
     try:
         content = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as e:
-        logger.warning("Error reading config at %s (%s). Using defaults.", path, e)
-        return AppConfig()
+        return _defaults_for_unusable_file(path, f"cannot be read ({e})", strict)
 
     try:
         data = json.loads(content)
     except (json.JSONDecodeError, TypeError) as e:
-        logger.warning("Config file at %s is not valid JSON. Using defaults.", path)
-        logger.debug("JSON decode error: %s", e)
-        return AppConfig()
+        return _defaults_for_unusable_file(path, f"is not valid JSON ({e})", strict)
     if not isinstance(data, dict):
-        logger.warning("Config file at %s is not a dictionary. Using defaults.", path)
-        return AppConfig()
+        return _defaults_for_unusable_file(path, "is not a JSON object", strict)
 
     clean_data = {k: v for k, v in data.items() if v is not None}
+    clean_data.update(overrides or {})
     unknown_keys = sorted(set(clean_data) - set(AppConfig.model_fields))
     if unknown_keys:
         logger.warning(
@@ -224,8 +312,16 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     try:
         return AppConfig(**clean_data)
     except ValidationError as e:
+        # The check of the two folders against each other names no field.
+        folders = ("watch_folder", "documents_root")
+        invalid_fields = {
+            field for error in e.errors() for field in error["loc"][:1] or folders
+        }
+        if invalid_fields.intersection(overrides or ()):
+            raise
         details = _format_validation_errors(e)
-        logger.error("Config file %s has invalid settings: %s", path, details)
+        if not strict:
+            logger.error("Config file %s has invalid settings: %s", path, details)
         raise ValueError(
             f"Config file {path} contains invalid settings ({details}). "
             "Fix or delete the file before continuing."
@@ -235,5 +331,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
 def save_config(config: AppConfig, config_path: Path | None = None) -> None:
     """Serialize configuration to a JSON file (strictly excluding secrets)."""
     path = config_path or get_default_config_path()
-    atomic_write(path, json.dumps(config.model_dump(mode="json"), indent=2))
+    atomic_write(
+        path.resolve() if path.is_symlink() else path,
+        json.dumps(config.model_dump(mode="json"), indent=2),
+    )
     logger.info("Configuration saved to %s", path)

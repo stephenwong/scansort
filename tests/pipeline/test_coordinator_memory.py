@@ -55,8 +55,11 @@ def _silence_real_toasts():
 
 @pytest.fixture(autouse=True)
 def _fast_file_stability():
-    with patch(
-        "scansort.pipeline.coordinator.wait_for_file_stability", return_value=True
+    with (
+        patch(
+            "scansort.pipeline.coordinator.wait_for_file_stability", return_value=True
+        ),
+        patch("scansort.pipeline.coordinator.FAILED_SOURCE_QUIET_S", 0.0),
     ):
         yield
 
@@ -459,3 +462,195 @@ def test_retrieve_memory_context_avoids_duplicate_count_calls(
             minimal_pdf, "bill.pdf", ["Utilities/Electricity"], cfg
         )
     assert calls == 1
+
+
+def _filings(count: int) -> list[dict]:
+    return [
+        {
+            "sha256": f"{index:064d}",
+            "status": "SUCCESS",
+            "destination_folder": "Utilities/Electricity",
+            "document_type": "Invoice",
+            "summary": f"Origin Energy electricity bill {index}",
+        }
+        for index in range(count)
+    ]
+
+
+def test_damaged_store_is_learned_again_with_the_next_scan(tmp_path: Path):
+    pipeline, _, inbox, _, app_dir = _make_pipeline(tmp_path)
+    store = MemoryStore(memory_db_path_for(app_dir))
+    store.backfill_from_history(_seed_history(app_dir, _filings(300)))
+    with sqlite3.connect(store.db_path) as conn:
+        (page_size,) = conn.execute("PRAGMA page_size").fetchone()
+        (root_page,) = conn.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'examples'"
+        ).fetchone()
+    conn.close()
+    with open(store.db_path, "r+b") as f:
+        f.seek((root_page - 1) * page_size)
+        f.write(b"\0" * page_size)
+
+    scan_file = inbox / "Origin Energy electricity bill.jpg"
+    _create_sample_scan(scan_file)
+    assert pipeline.process_file(scan_file) is not None
+
+    assert pipeline.classifier.classify_document.call_args.kwargs["examples"]
+    assert store.count() == 301
+
+
+@pytest.mark.parametrize("fallback_folder", ["_Review_Needed", "Needs_Review"])
+def test_parked_scan_is_no_example_for_the_next_one(
+    tmp_path: Path, fallback_folder: str
+):
+    pipeline, _, inbox, docs_root, app_dir = _make_pipeline(
+        tmp_path, fallback_folder=fallback_folder
+    )
+    parked = _classification()
+    parked.target_folder = "_Review_Needed"
+    pipeline.classifier.classify_document.return_value = parked
+
+    for name, colour in (
+        ("Electricity bill 1", "white"),
+        ("Electricity bill 2", "red"),
+    ):
+        scan_file = inbox / f"{name}.jpg"
+        Image.new("RGB", (200, 200), color=colour).save(scan_file, format="JPEG")
+        dest = pipeline.process_file(scan_file)
+        assert dest.parent == docs_root / fallback_folder
+
+    assert not pipeline.classifier.classify_document.call_args.kwargs["examples"]
+    assert MemoryStore(memory_db_path_for(app_dir)).count() == 0
+
+
+def test_bar_of_a_folder_is_used_under_its_name_on_disk(
+    tmp_path: Path, minimal_pdf: Path
+):
+    pipeline, cfg, _, docs_root, app_dir = _make_pipeline(tmp_path)
+    (docs_root / "Fu\u0308hrerschein").mkdir()
+    _seed_history(
+        app_dir,
+        [
+            {
+                "sha256": "a" * 64,
+                "status": "UNDONE",
+                "destination_folder": "F\u00fchrerschein",
+            }
+        ],
+    )
+    pipeline._classify_scan(minimal_pdf, "scan.pdf", cfg)
+    bars = pipeline.classifier.classify_document.call_args.kwargs["folder_thresholds"]
+    assert list(bars.values()) == [0.75]
+
+
+_CORRECTION = {
+    "sha256": "c" * 64,
+    "status": "UNDONE",
+    "destination_folder": "Utilities/Electricity",
+}
+
+
+def test_stricter_bar_is_kept_when_the_memory_search_fails(
+    tmp_path: Path, minimal_pdf: Path
+):
+    pipeline, cfg, *_, app_dir = _make_pipeline(tmp_path)
+    _seed_history(app_dir, [*_filings(3), _CORRECTION])
+
+    with patch.object(
+        MemoryStore, "search", side_effect=sqlite3.OperationalError("locked")
+    ):
+        pipeline._classify_scan(minimal_pdf, "bill.pdf", cfg)
+
+    kwargs = pipeline.classifier.classify_document.call_args.kwargs
+    assert not kwargs["examples"]
+    assert kwargs["folder_thresholds"] == {"Utilities/Electricity": 0.75}
+
+
+def test_search_works_although_its_working_copy_cannot_be_deleted(
+    tmp_path: Path, minimal_pdf: Path, monkeypatch
+):
+    pipeline, cfg, *_, app_dir = _make_pipeline(tmp_path)
+    _seed_history(app_dir, [*_filings(3), _CORRECTION])
+    real_unlink = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path.name.startswith(".queryskim_"):
+            raise PermissionError("in use by another program")
+        return real_unlink(path, *args, **kwargs)
+
+    def ocr(pdf_path, *, output_path, **_kwargs):
+        output_path.write_bytes(pdf_path.read_bytes())
+        return output_path, 90.0
+
+    monkeypatch.setattr("scansort.classification.memory.has_ocr_support", lambda: True)
+    monkeypatch.setattr("scansort.classification.memory.ocr_pdf_inplace", ocr)
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    pipeline._classify_scan(minimal_pdf, "Origin Energy electricity bill.pdf", cfg)
+
+    kwargs = pipeline.classifier.classify_document.call_args.kwargs
+    assert kwargs["examples"]
+    assert kwargs["folder_thresholds"] == {"Utilities/Electricity": 0.75}
+
+
+def test_learned_example_has_the_time_of_the_history_record(tmp_path: Path):
+    pipeline, _, inbox, _, app_dir = _make_pipeline(tmp_path)
+    scan_file = inbox / "scan001.jpg"
+    _create_sample_scan(scan_file)
+    pipeline.process_file(scan_file)
+
+    (row,) = (
+        json.loads(line)
+        for line in (app_dir / "history.jsonl").read_text("utf-8").splitlines()
+    )
+    (example,) = MemoryStore(memory_db_path_for(app_dir)).list_examples()
+    assert example["timestamp"] == row["timestamp"] != ""
+
+
+@pytest.mark.parametrize("forgotten_by", ["folder", "document"])
+def test_forgotten_examples_do_not_come_back_with_the_next_scan(
+    tmp_path: Path, minimal_pdf: Path, forgotten_by: str
+):
+    pipeline, cfg, *_, app_dir = _make_pipeline(tmp_path)
+    (filing,) = _filings(1)
+    _seed_history(app_dir, [filing])
+    store = MemoryStore(memory_db_path_for(app_dir))
+    store.index_record(filing)  # learned on filing; the history was never read
+
+    if forgotten_by == "folder":
+        assert store.forget_folder("Utilities/Electricity") == 1
+    else:
+        assert store.remove(filing["sha256"], forget=True)
+    pipeline._classify_scan(minimal_pdf, "Origin Energy electricity bill.pdf", cfg)
+
+    assert store.count() == 0
+    assert not pipeline.classifier.classify_document.call_args.kwargs["examples"]
+
+
+def test_earlier_filings_are_learned_although_another_one_was_stored_first(
+    tmp_path: Path, minimal_pdf: Path
+):
+    """Review can store a filing before the first scan reads the history."""
+    pipeline, cfg, *_, app_dir = _make_pipeline(tmp_path)
+    _seed_history(app_dir, _filings(10))
+    store = MemoryStore(memory_db_path_for(app_dir))
+    store.index_record({**_filings(1)[0], "sha256": "f" * 64})
+
+    pipeline._classify_scan(minimal_pdf, "Origin Energy electricity bill.pdf", cfg)
+    assert store.count() == 11
+
+
+def test_history_is_read_with_the_next_scan_after_a_read_error(
+    tmp_path: Path, minimal_pdf: Path
+):
+    pipeline, cfg, inbox, _, app_dir = _make_pipeline(tmp_path)
+    _seed_history(app_dir, _filings(10))
+    scan_file = inbox / "scan001.jpg"
+    _create_sample_scan(scan_file)
+    store = MemoryStore(memory_db_path_for(app_dir))
+
+    with patch.object(MemoryStore, "backfill_from_history", return_value=0):
+        pipeline.process_file(scan_file)
+    assert store.count() == 1  # only the scan itself
+    pipeline._classify_scan(minimal_pdf, "Origin Energy electricity bill.pdf", cfg)
+    assert store.count() == 11

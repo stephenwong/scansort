@@ -1,15 +1,54 @@
 """Shared atomic file-writing and relative-path safety utilities."""
 
+import contextlib
+import errno
 import logging
 import os
+import shutil
+import stat
 import sys
 import tempfile
+import time
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO
 
+from scansort.core.constants import REVIEW_NEEDED_DIR
+
 logger = logging.getLogger(__name__)
+
+# Limit for a lock that another ScanSort process holds (Windows only).
+LOCK_WAIT_S = 300.0
+
+# Read once: os.umask can only be read by changing it for all threads.
+_UMASK = os.umask(0)
+os.umask(_UMASK)
+
+
+def _copy_mode(target: Path, tmp_path: Path) -> None:
+    """Give a temporary file the mode that *target* has or would get as a new file."""
+    if sys.platform == "win32":
+        return
+    with contextlib.suppress(OSError):  # some mounts refuse chmod
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except FileNotFoundError:
+            mode = 0o666 & ~_UMASK
+        tmp_path.chmod(mode)
+
+
+def _sync_folder(folder: Path) -> None:
+    """Make a rename in *folder* survive a power cut (POSIX only)."""
+    if sys.platform == "win32":
+        return
+    with contextlib.suppress(OSError):  # some mounts refuse it
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def atomic_write(
@@ -21,6 +60,8 @@ def atomic_write(
     The temporary file is created next to ``target`` (same filesystem) and is
     always cleaned up, even when the write or rename fails. Disk buffers are
     explicitly flushed and synchronized via ``os.fsync`` before the atomic rename.
+    A replaced file keeps its mode; a new one gets the usual mode of a new file. A
+    symbolic link is replaced, not followed.
 
     Args:
         target: Destination file path. Parent directories are created as needed.
@@ -46,10 +87,21 @@ def atomic_write(
                 tmp_file.write(data)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
-        tmp_path.replace(target)
+        _copy_mode(target, tmp_path)
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                tmp_path.replace(target)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+        _sync_folder(target.parent)
     finally:
         if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -89,7 +141,18 @@ def _apply_advisory_lock(fileno: int, *, acquire: bool) -> None:
     if sys.platform == "win32":
         import msvcrt
 
-        msvcrt.locking(fileno, msvcrt.LK_LOCK if acquire else msvcrt.LK_UNLCK, 1)
+        if not acquire:
+            msvcrt.locking(fileno, msvcrt.LK_UNLCK, 1)
+            return
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                msvcrt.locking(fileno, msvcrt.LK_LOCK, 1)
+                return
+            except OSError as e:
+                # EDEADLK only means that LK_LOCK gave up after its ten attempts.
+                if e.errno != errno.EDEADLK or time.monotonic() >= deadline:
+                    raise
     else:
         import fcntl
 
@@ -126,10 +189,34 @@ def normalize_relative_folder(folder: str | Path) -> str:
     Example:
         'Finances\\\\Tax\\\\2024/' -> 'Finances/Tax/2024'
         '' or '.' -> ''
+        'Vendors/Acme Inc.' -> 'Vendors/Acme Inc' (on Windows)
     """
     cleaned = str(folder).replace("\\", "/").strip()
     segments = [p.strip() for p in cleaned.split("/") if p.strip() and p.strip() != "."]
+    if sys.platform == "win32":
+        # Windows drops trailing periods when it creates a folder.
+        segments = [p.rstrip(". ") or p for p in segments]
     return "/".join(segments)
+
+
+def folder_key(folder: str | Path) -> str:
+    """Return the key under which two spellings of one relative folder are equal.
+
+    Letter case, slashes, blanks around a name and the way accents are composed
+    do not matter; the folder on disk may be spelled in any of these forms.
+    """
+    return unicodedata.normalize("NFC", normalize_relative_folder(folder)).lower()
+
+
+def is_review_folder(folder: str | Path, fallback_folder: str) -> bool:
+    """Return True for the review folder, under either of its names, and all below it.
+
+    Gemini answers with ``_Review_Needed``; the user can give the real folder
+    another name with ``fallback_folder``.
+    """
+    key = folder_key(folder)
+    roots = {folder_key(REVIEW_NEEDED_DIR), folder_key(fallback_folder)} - {""}
+    return any(key == root or key.startswith(f"{root}/") for root in roots)
 
 
 def resolve_collision(dest_folder: Path, filename: str) -> Path:
@@ -163,6 +250,96 @@ def resolve_collision(dest_folder: Path, filename: str) -> Path:
             )
             return collision_candidate
         counter += 1
+
+
+def move_into(
+    source: Path,
+    folder: Path,
+    name: str,
+    *,
+    keep_source: bool = False,
+    staged: bool = False,
+) -> Path:
+    """Move ``source`` to a free name in ``folder``: complete or not at all.
+
+    ``keep_source`` copies instead. ``staged`` marks a private copy in the app
+    folder: a leftover there does not turn a finished move into a failure.
+    """
+    size = source.stat().st_size
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = _reserve_name(folder, name)
+    try:
+        if keep_source:
+            _copy_complete(source, dest)
+        else:
+            try:
+                os.replace(source, dest)
+            except OSError:  # another drive, or the file is in use
+                _copy_complete(source, dest)
+                remove_file(source)
+    except BaseException as e:  # Ctrl+C must not leave the empty file either
+        gone = not source.exists()
+        if (
+            isinstance(e, OSError)
+            and (staged or gone)
+            and dest.exists()
+            and dest.stat().st_size == size
+        ):
+            logger.warning("Moved %s, but the clean-up failed: %s", source.name, e)
+            return dest
+        with contextlib.suppress(OSError):
+            # Never delete what may be the only copy; an empty file is our own.
+            if not gone or dest.stat().st_size == 0:
+                remove_file(dest)
+        raise
+    return dest
+
+
+def _reserve_name(folder: Path, name: str) -> Path:
+    """Create an empty file under the first free name, so nobody else can take it."""
+    stem, suffix, n = Path(name).stem, Path(name).suffix, 0
+    while True:
+        candidate = folder / (f"{stem}_{n}{suffix}" if n else name)
+        try:
+            candidate.touch(exist_ok=False)
+            return candidate
+        except FileExistsError:
+            n += 1
+
+
+def _copy_complete(source: Path, dest: Path) -> None:
+    with open(source, "rb") as src:
+        atomic_write(dest, lambda out: shutil.copyfileobj(src, out))
+    st = source.stat()
+    with contextlib.suppress(OSError):
+        os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+def remove_file(path: Path) -> None:
+    """Delete a file, on Windows also a write-protected one."""
+    try:
+        path.unlink()
+    except PermissionError:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & stat.S_IWRITE:  # the folder or another program refuses it
+            raise
+        path.chmod(mode | stat.S_IWRITE)
+        try:
+            path.unlink()
+        except OSError:
+            with contextlib.suppress(OSError):
+                path.chmod(mode)
+            raise
+
+
+def remove_link(link: Path) -> None:
+    """Remove a symbolic link after its document was filed; the document stays."""
+    try:
+        # Another program may have put a real file there since the filing began.
+        if link.is_symlink():
+            link.unlink()
+    except OSError as e:
+        logger.warning("Could not remove the link %s: %s", link, e)
 
 
 def open_in_file_manager(path: Path) -> bool:

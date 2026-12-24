@@ -7,18 +7,28 @@ import tkinter as tk
 from collections.abc import Callable
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import Any
+
+from pydantic import ValidationError
 
 from scansort.classification.doctor import (
-    ACTION_NONE,
     DoctorFinding,
     apply_doctor_action,
+    describe_doctor_action,
     run_doctor,
 )
-from scansort.classification.taxonomy import build_taxonomy_tree, scan_documents_folders
+from scansort.classification.taxonomy import (
+    build_taxonomy_tree,
+    run_rescan,
+    scan_documents_folders,
+)
 from scansort.core.config import (
     AppConfig,
+    absolute_folder,
+    expand_folder,
     get_default_app_dir,
     load_config,
+    resolve_folder,
     save_config,
 )
 from scansort.core.constants import OPERATIONS_LOCK_FILENAME, SUPPORTED_GEMINI_MODELS
@@ -52,8 +62,9 @@ _DIALOG_LOCK = threading.Lock()
 
 _FOOTNOTE_FONT = ("TkDefaultFont", 8, "italic")
 
-#: Fields the Settings dialog owns; everything else is merged from disk on save
-#: so a concurrent CLI mutation is not clobbered by the dialog's stale snapshot.
+#: Fields the Settings dialog shows. A save writes only those that the user changed;
+#: everything else is merged from disk, so that neither a concurrent CLI mutation is
+#: clobbered nor a one-time option such as ``watch --dry-run`` made permanent.
 _DIALOG_MANAGED_FIELDS: tuple[str, ...] = (
     "watch_folder",
     "documents_root",
@@ -70,12 +81,15 @@ def open_settings_dialog(
     config: AppConfig | None = None,
     on_applied: Callable[[AppConfig], None] | None = None,
     doctor: bool = False,
+    pipeline: Any = None,
 ) -> "SettingsDialog":
     """Open or focus the singleton settings dialog window.
 
     Thread-safe via ``_DIALOG_LOCK``; returns the existing open instance if one
     is already active, or instantiates a new one. When ``doctor`` is True, the
-    Taxonomy Doctor analysis runs as soon as the dialog is built.
+    Taxonomy Doctor analysis runs as soon as the window handles events. The
+    ``ScanSortPipeline`` in ``pipeline`` files what the Drop Zone receives and
+    takes over the saved settings.
     """
     existing = SettingsDialog.focus_existing()
     if existing is not None:
@@ -88,7 +102,9 @@ def open_settings_dialog(
 
     # Construct outside the lock: __init__ performs keyring/registry I/O and a
     # recursive taxonomy scan, which must not block other tray interactions.
-    dialog = SettingsDialog(config=config, on_applied=on_applied, doctor=doctor)
+    dialog = SettingsDialog(
+        config=config, on_applied=on_applied, doctor=doctor, pipeline=pipeline
+    )
     return SettingsDialog.register_or_existing(dialog)
 
 
@@ -114,37 +130,57 @@ class SettingsDialog(SingletonToplevel):
         config: AppConfig | None = None,
         on_applied: Callable[[AppConfig], None] | None = None,
         doctor: bool = False,
+        pipeline: Any = None,
     ) -> None:
         super().__init__(master)
 
-        self.title("ScanSort Settings")
-        self.resizable(True, True)
-        self.minsize(580, 620)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        try:
+            self.title("ScanSort Settings")
+            self.resizable(True, True)
+            self.minsize(580, 620)
+            self.protocol("WM_DELETE_WINDOW", self.destroy)
 
-        self.app_config: AppConfig = config or load_config()
-        self.on_applied = on_applied
+            self.app_config: AppConfig = config or load_config()
+            self.on_applied = on_applied
+            self._pipeline = pipeline
 
-        self.watch_var = tk.StringVar(value=str(self.app_config.watch_folder))
-        self.docs_var = tk.StringVar(value=str(self.app_config.documents_root))
-        self.api_key_var = tk.StringVar()
-        self.show_key_var = tk.BooleanVar(value=False)
-        self.model_var = tk.StringVar(value=self.app_config.gemini_model)
-        self.fallback_var = tk.StringVar(value=self.app_config.fallback_folder)
-        self.dry_run_var = tk.BooleanVar(value=self.app_config.dry_run)
-        self.autorun_var = tk.BooleanVar(value=is_autorun_enabled())
-        self.context_menu_var = tk.BooleanVar(value=is_context_menu_enabled())
-        self.ocr_var = tk.BooleanVar(value=self.app_config.ocr_enabled)
-        self.ocr_menu_var = tk.BooleanVar(value=is_ocr_menu_enabled())
-        self.rag_memory_var = tk.BooleanVar(value=self.app_config.rag_memory_enabled)
-        self._doctor_findings: list[DoctorFinding] = []
-        self._doctor_root: Path | None = None
-        self._dismissed_finding_ids: set[str] = set()
+            self.watch_var = tk.StringVar(
+                master=self, value=str(self.app_config.watch_folder)
+            )
+            self.docs_var = tk.StringVar(
+                master=self, value=str(self.app_config.documents_root)
+            )
+            self.api_key_var = tk.StringVar(master=self)
+            self.show_key_var = tk.BooleanVar(master=self, value=False)
+            self.model_var = tk.StringVar(
+                master=self, value=self.app_config.gemini_model
+            )
+            self.fallback_var = tk.StringVar(
+                master=self, value=self.app_config.fallback_folder
+            )
+            self.dry_run_var = tk.BooleanVar(master=self, value=self.app_config.dry_run)
+            self.autorun_var = tk.BooleanVar(master=self, value=is_autorun_enabled())
+            self.context_menu_var = tk.BooleanVar(
+                master=self, value=is_context_menu_enabled()
+            )
+            self.ocr_var = tk.BooleanVar(master=self, value=self.app_config.ocr_enabled)
+            self.ocr_menu_var = tk.BooleanVar(master=self, value=is_ocr_menu_enabled())
+            self.rag_memory_var = tk.BooleanVar(
+                master=self, value=self.app_config.rag_memory_enabled
+            )
+            self._doctor_findings: list[DoctorFinding] = []
+            self._doctor_root: Path | None = None
+            self._dismissed_finding_ids: set[str] = set()
 
-        self._build_ui()
-        self.refresh_taxonomy_tree()
-        if doctor:
-            self.run_taxonomy_doctor()
+            self._build_ui()
+            self.refresh_taxonomy_tree()
+            if doctor:
+                # Not here: its message box would wait for an answer before the
+                # window is registered, and a second click would open another one.
+                self.after(0, self.run_taxonomy_doctor)
+        except BaseException:
+            self.destroy()
+            raise
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding="16 16 16 16")
@@ -185,7 +221,7 @@ class SettingsDialog(SingletonToplevel):
         tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.tree = ttk.Treeview(
-            tree_frame, yscrollcommand=tree_scroll.set, selectmode="browse"
+            tree_frame, yscrollcommand=tree_scroll.set, selectmode="browse", height=4
         )
         self.tree.heading("#0", text="Folder Structure", anchor=tk.W)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -211,6 +247,7 @@ class SettingsDialog(SingletonToplevel):
             show="headings",
             yscrollcommand=doctor_scroll.set,
             selectmode="browse",
+            height=4,
         )
         self.doctor_tree.heading("severity", text="Severity", anchor=tk.W)
         self.doctor_tree.heading("finding", text="Finding", anchor=tk.W)
@@ -326,11 +363,11 @@ class SettingsDialog(SingletonToplevel):
         memory_frame.pack(fill=tk.X, pady=(0, 10))
         ttk.Checkbutton(
             memory_frame,
-            text="Learn from my past filings to improve sorting (stays on this computer)",
+            text="Learn from my past filings (short summaries of them go to Gemini)",
             variable=self.rag_memory_var,
             command=self._refresh_memory_count,
         ).pack(anchor=tk.W, pady=2)
-        self.memory_count_var = tk.StringVar()
+        self.memory_count_var = tk.StringVar(master=self)
         ttk.Label(memory_frame, textvariable=self.memory_count_var).pack(
             anchor=tk.W, pady=2
         )
@@ -341,7 +378,7 @@ class SettingsDialog(SingletonToplevel):
 
         # 5. Buttons
         btn_bar = ttk.Frame(container)
-        btn_bar.pack(fill=tk.X, side=tk.BOTTOM, pady=(8, 0))
+        btn_bar.pack(fill=tk.X, side=tk.BOTTOM, pady=(8, 0), before=folder_frame)
 
         ttk.Button(btn_bar, text="Save & Apply", command=self.on_save).pack(
             side=tk.RIGHT, padx=(6, 0)
@@ -390,7 +427,9 @@ class SettingsDialog(SingletonToplevel):
                 memory_db_path_for,
             )
 
-            MemoryStore(memory_db_path_for(get_default_app_dir())).clear()
+            MemoryStore(memory_db_path_for(get_default_app_dir())).clear(
+                raise_errors=True
+            )
             self._refresh_memory_count()
         except Exception as e:  # noqa: BLE001 - best-effort with user feedback
             messagebox.showerror(
@@ -430,14 +469,14 @@ class SettingsDialog(SingletonToplevel):
         for item in self.tree.get_children():
             self.tree.delete(item)
 
-        docs_path = Path(self.docs_var.get())
+        docs_path = expand_folder(self.docs_var.get())
         if not docs_path.is_dir():
             return
 
         folders = scan_documents_folders(
             docs_root=docs_path,
             max_depth=self.app_config.max_folder_depth,
-            fallback_folder=self.fallback_var.get(),
+            fallback_folder=self.app_config.fallback_folder,
         )
         tree_dict = build_taxonomy_tree(folders)
 
@@ -451,17 +490,17 @@ class SettingsDialog(SingletonToplevel):
     def run_taxonomy_doctor(self) -> None:
         """Analyze the current documents tree and populate the findings list."""
         docs_raw = self.docs_var.get().strip()
-        docs_path = Path(docs_raw) if docs_raw else None
+        docs_path = expand_folder(docs_raw) if docs_raw else None
         if docs_path is None or not docs_path.is_dir():
             self._doctor_findings = []
             self._doctor_root = None
             self._populate_doctor_tree()
-            if docs_path is None:
-                messagebox.showerror(
-                    "Taxonomy Doctor",
-                    "Documents Destination Root cannot be empty.",
-                    parent=self,
-                )
+            problem = (
+                "Documents Destination Root cannot be empty."
+                if docs_path is None
+                else f"Documents folder not found: {docs_path}. Is the drive connected?"
+            )
+            messagebox.showerror("Taxonomy Doctor", problem, parent=self)
             return
 
         # Pin the analyzed root so an Approve can never act on a root different
@@ -485,25 +524,21 @@ class SettingsDialog(SingletonToplevel):
 
     def _doctor_config(self, docs_root: Path) -> AppConfig:
         """Build a config snapshot rooted at *docs_root* for doctor operations."""
-        return self.app_config.model_copy(
-            update={
-                "documents_root": docs_root,
-                "fallback_folder": self.fallback_var.get().strip()
-                or self.app_config.fallback_folder,
-            }
-        )
+        return self.app_config.model_copy(update={"documents_root": docs_root})
 
     def _populate_doctor_tree(self) -> None:
         """Render the current findings into the doctor treeview."""
         for item in self.doctor_tree.get_children():
             self.doctor_tree.delete(item)
         for index, finding in enumerate(self._doctor_findings):
-            suffix = "" if finding.action == ACTION_NONE else "  [actionable]"
+            # In front of the message, whose end is often outside the column.
+            action = describe_doctor_action(finding)
+            prefix = f"[{action}]  " if action else ""
             self.doctor_tree.insert(
                 "",
                 tk.END,
                 iid=str(index),
-                values=(finding.severity, f"{finding.message}{suffix}"),
+                values=(finding.severity, f"{prefix}{finding.message}"),
             )
 
     def _selected_doctor_finding(self) -> DoctorFinding | None:
@@ -540,6 +575,8 @@ class SettingsDialog(SingletonToplevel):
             messagebox.showerror("Taxonomy Doctor", str(e), parent=self)
             return
         show_toast("ScanSort Taxonomy Doctor", message)
+        # The running classifier reads the folder list that this rewrites.
+        run_rescan(self.app_config)
         self.refresh_taxonomy_tree()
         self.run_taxonomy_doctor()
 
@@ -561,34 +598,22 @@ class SettingsDialog(SingletonToplevel):
 
     def _resolve_new_config(self) -> AppConfig | None:
         """Validate dialog inputs and build the updated config, or None on error."""
-        watch_raw = self.watch_var.get().strip()
-        docs_raw = self.docs_var.get().strip()
-        model_val = self.model_var.get().strip()
-        fallback_val = self.fallback_var.get().strip()
+        updated_dict = self.app_config.model_dump()
+        for field, label, var in (
+            ("watch_folder", "Scanner Drop Folder", self.watch_var),
+            ("documents_root", "Documents Destination Root", self.docs_var),
+        ):
+            raw = var.get().strip()
+            try:
+                updated_dict[field] = resolve_folder(absolute_folder(raw))
+            except ValueError as e:
+                problem = f"{label}: {e}" if raw else f"{label} cannot be empty."
+                messagebox.showerror("Configuration Error", problem, parent=self)
+                return None
 
-        if not watch_raw:
-            messagebox.showerror(
-                "Configuration Error",
-                "Scanner Drop Folder cannot be empty.",
-                parent=self,
-            )
-            return None
-        if not docs_raw:
-            messagebox.showerror(
-                "Configuration Error",
-                "Documents Destination Root cannot be empty.",
-                parent=self,
-            )
-            return None
-
-        watch_path = Path(watch_raw).resolve()
-        docs_path = Path(docs_raw).resolve()
         try:
-            updated_dict = self.app_config.model_dump()
-            updated_dict["watch_folder"] = watch_path
-            updated_dict["documents_root"] = docs_path
-            updated_dict["gemini_model"] = model_val
-            updated_dict["fallback_folder"] = fallback_val
+            updated_dict["gemini_model"] = self.model_var.get().strip()
+            updated_dict["fallback_folder"] = self.fallback_var.get().strip()
             updated_dict["dry_run"] = self.dry_run_var.get()
             updated_dict["start_on_boot"] = self.autorun_var.get()
             updated_dict["ocr_enabled"] = self.ocr_var.get()
@@ -596,7 +621,12 @@ class SettingsDialog(SingletonToplevel):
             new_cfg = AppConfig(**updated_dict)
             new_cfg.ensure_directories()
         except (ValueError, OSError) as e:
-            messagebox.showerror("Configuration Error", str(e), parent=self)
+            problem = str(e)
+            if isinstance(e, ValidationError):  # its text is written for programmers
+                problem = "\n".join(
+                    error["msg"].removeprefix("Value error, ") for error in e.errors()
+                )
+            messagebox.showerror("Configuration Error", problem, parent=self)
             return None
         return new_cfg
 
@@ -606,23 +636,32 @@ class SettingsDialog(SingletonToplevel):
         """Persist *new_cfg*, rolling back the saved credential on failure.
 
         Reloads the on-disk config inside the lock and overlays only the fields
-        this dialog manages, so a concurrent CLI mutation to any other field is
-        not silently reverted by the dialog's stale snapshot. Returns the
-        reconciled config (or None on failure).
+        that the user changed in this dialog, so a concurrent CLI mutation is
+        not silently reverted by the dialog's stale snapshot. Returns the config
+        for the running app, which keeps every value that the dialog shows (or
+        None on failure).
         """
         try:
             op_lock = get_default_app_dir() / OPERATIONS_LOCK_FILENAME
             with interprocess_file_lock(op_lock):
                 try:
-                    disk_cfg = load_config()
+                    disk_cfg = load_config(strict=True)
                 except ValueError:
                     disk_cfg = new_cfg
-                merged = disk_cfg.model_dump()
-                for field in _DIALOG_MANAGED_FIELDS:
-                    merged[field] = getattr(new_cfg, field)
-                reconciled = AppConfig(**merged)
-                save_config(reconciled)
-            return reconciled
+                shown = {f: getattr(new_cfg, f) for f in _DIALOG_MANAGED_FIELDS}
+                before = self.app_config.model_dump()
+                for field in ("watch_folder", "documents_root"):
+                    before[field] = resolve_folder(before[field])
+                # Autorun is read from the system, not from the config.
+                changed = {
+                    field: value
+                    for field, value in shown.items()
+                    if field == "start_on_boot" or value != before[field]
+                }
+                stored = disk_cfg.model_dump()
+                session_cfg = AppConfig(**stored | shown)
+                save_config(AppConfig(**stored | changed))
+            return session_cfg
         except (OSError, ValueError) as e:
             # Roll back the credential so the vault does not disagree with the
             # config that failed to persist.
@@ -657,7 +696,7 @@ class SettingsDialog(SingletonToplevel):
                     op_lock = get_default_app_dir() / OPERATIONS_LOCK_FILENAME
                     with interprocess_file_lock(op_lock):
                         try:
-                            disk_cfg = load_config()
+                            disk_cfg = load_config(strict=True)
                         except ValueError:
                             disk_cfg = new_cfg
                         disk_cfg.start_on_boot = actual_autorun
@@ -681,12 +720,10 @@ class SettingsDialog(SingletonToplevel):
 
         ocr_menu_ok = True
         try:
-            desired_ocr_menu = self.ocr_menu_var.get()
-            if desired_ocr_menu != is_ocr_menu_enabled():
-                if desired_ocr_menu:
-                    ocr_menu_ok = enable_ocr_menu()
-                else:
-                    ocr_menu_ok = disable_ocr_menu()
+            if self.ocr_menu_var.get():
+                ocr_menu_ok = enable_ocr_menu()
+            elif is_ocr_menu_enabled():
+                ocr_menu_ok = disable_ocr_menu()
             if not ocr_menu_ok:
                 logger.warning("Could not update OCR context menu setting.")
         except OSError as e:
@@ -703,7 +740,7 @@ class SettingsDialog(SingletonToplevel):
         new_key = self.api_key_var.get().strip()
         prior_key: str | None = None
         if new_key:
-            prior_key = get_api_key()
+            prior_key = get_api_key(include_env=False)
             try:
                 set_api_key(new_key)
             except (ValueError, OSError) as e:
@@ -722,13 +759,25 @@ class SettingsDialog(SingletonToplevel):
         )
 
         self.app_config = new_cfg
-        if self.on_applied is not None:
-            try:
+        applied = True
+        try:
+            # First: it takes back the scans that wait with the old settings.
+            if self.on_applied is not None:
                 self.on_applied(new_cfg)
-            except Exception as e:  # noqa: BLE001
-                logger.error("Error in on_applied callback: %s", e)
+            # A Drop Zone opened here can have a pipeline that the app does not know.
+            if self._pipeline is not None and self._pipeline.config is not new_cfg:
+                self._pipeline.update_config(new_cfg)
+        except Exception as e:  # noqa: BLE001
+            logger.error("The running app could not take over the settings: %s", e)
+            applied = False
 
-        if context_menu_ok and autorun_ok and ocr_menu_ok:
+        if not applied:
+            show_toast(
+                "ScanSort Settings",
+                "Settings saved, but the running monitor could not take them over. "
+                "Restart ScanSort to apply them.",
+            )
+        elif context_menu_ok and autorun_ok and ocr_menu_ok:
             show_toast("ScanSort Settings", "Settings saved and applied successfully.")
         else:
             show_toast(
@@ -740,4 +789,10 @@ class SettingsDialog(SingletonToplevel):
     def _open_drop_zone(self) -> None:
         from scansort.ui.drop_zone import open_drop_zone_window
 
-        open_drop_zone_window(master=self, config=self.app_config)
+        if self._pipeline is None:
+            from scansort.pipeline.coordinator import ScanSortPipeline
+
+            self._pipeline = ScanSortPipeline(self.app_config)
+        open_drop_zone_window(
+            master=self, config=self.app_config, pipeline=self._pipeline
+        )

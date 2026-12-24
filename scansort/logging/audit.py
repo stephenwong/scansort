@@ -1,10 +1,14 @@
 """Audit logger maintaining dual JSONL and CSV execution logs for all processed scans."""
 
+import contextlib
 import csv
+import errno
 import io
 import json
 import logging
 import os
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +37,43 @@ CSV_FIELD_MAPPING: list[tuple[str, str]] = [
 CSV_HEADERS: list[str] = [header for header, _ in CSV_FIELD_MAPPING]
 
 _FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+# Encoded CSV lines that could not be appended, for example while Excel has the file
+# open. They are kept per file, because undo and the windows use loggers of their own.
+_PENDING_LINES: dict[Path, bytes] = {}
+_PENDING_LINES_LOCK = threading.Lock()
+
+
+# How long a history record is retried while another program holds history.jsonl.
+JSONL_RETRY_S = 1.0
+_JSONL_RETRY_STEP_S = 0.1
+
+
+def _append_line(path: Path, line: bytes, *, is_csv: bool = False) -> None:
+    """Append a complete line in one write, never onto the end of a cut-off line."""
+    with open(path, "ab+", buffering=0) as f:
+        size = f.seek(0, os.SEEK_END)
+        if size:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.seek(0)
+                # A quoted cell that the cut has left open would swallow the line.
+                open_cell = is_csv and f.read().count(b'"') % 2
+                line = (b'"\n' if open_cell else b"\n") + line
+        if f.write(line) < len(line):
+            # The drive is full. Without the fragment the line can be repeated.
+            f.truncate(size)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        # The line is in the file: an error here must not make a caller repeat it.
+        with contextlib.suppress(OSError):
+            os.fsync(f.fileno())
+
+
+def _csv_line(row: list[str]) -> bytes:
+    """Return *row* as one encoded CSV line."""
+    buffer = io.StringIO()
+    csv.writer(buffer).writerow(row)
+    return buffer.getvalue().encode("utf-8")
 
 
 def _sanitize_csv_cell(value: object) -> str:
@@ -69,9 +110,19 @@ class AuditLogger:
             self._bootstrapped_csvs.discard(path)
 
         path.parent.mkdir(parents=True, exist_ok=True)
+        if (
+            path == self.mirror_csv_path
+            and self.csv_path.exists()
+            and (not path.exists() or path.stat().st_size == 0)
+        ):
+            # A new mirror also holds the filings from before it was switched on.
+            atomic_write(path, self.csv_path.read_bytes())
+            # The copy lacks exactly the rows that history.csv still lacks.
+            _PENDING_LINES[path] = _PENDING_LINES.get(self.csv_path, b"")
         # Append-only open never truncates a file another process
-        # populated; the added row is only written for an empty file.
-        with open(path, "a", newline="", encoding="utf-8") as f:
+        # populated; the added row is only written for an empty file. Excel needs
+        # the byte order mark to recognise UTF-8.
+        with open(path, "a", newline="", encoding="utf-8-sig") as f:
             if os.fstat(f.fileno()).st_size == 0:
                 csv.writer(f).writerow(CSV_HEADERS)
                 f.flush()
@@ -108,19 +159,19 @@ class AuditLogger:
             return
         self._migration_attempted.add(path)
         try:
-            with open(path, newline="", encoding="utf-8") as f:
+            with open(path, newline="", encoding="utf-8-sig") as f:
                 first_line = f.readline()
-        except (OSError, UnicodeError) as e:
+            existing = next(csv.reader([first_line]), []) if first_line else []
+        except (OSError, UnicodeError, csv.Error) as e:
             logger.error("Failed to inspect CSV header at %s: %s", path, e)
             return
-        existing = next(csv.reader([first_line]), []) if first_line else []
         if not existing or existing == CSV_HEADERS:
             return
         if existing != CSV_HEADERS[: len(existing)]:
             return
 
         try:
-            with open(path, newline="", encoding="utf-8") as f:
+            with open(path, newline="", encoding="utf-8-sig") as f:
                 rows = list(csv.reader(f))
         except (OSError, UnicodeError, csv.Error) as e:
             logger.error("Failed to read legacy CSV at %s: %s", path, e)
@@ -132,15 +183,53 @@ class AuditLogger:
         buffer = io.StringIO()
         csv.writer(buffer).writerows(migrated)
         try:
-            atomic_write(path, buffer.getvalue())
+            atomic_write(path, buffer.getvalue().encode("utf-8-sig"))
         except OSError as e:
             logger.error("Failed to migrate CSV header at %s: %s", path, e)
 
-    def log_scan(self, entry: dict[str, Any]) -> None:
+    def _append_jsonl(self, line: bytes) -> None:
+        """Append a history record, retrying while another program has the file."""
+        deadline = time.monotonic() + JSONL_RETRY_S
+        while True:
+            try:
+                self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+                _append_line(self.jsonl_path, line)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(_JSONL_RETRY_STEP_S)
+
+    def _append_csv(self, path: Path, line: bytes) -> None:
+        """Prepare the header and append the waiting rows and *line* under one lock.
+
+        Without the lock they are still written. The caller holds
+        ``_PENDING_LINES_LOCK``.
+        """
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(
+                    interprocess_file_lock(path.parent / (path.name + ".lock"))
+                )
+            except OSError as e:
+                logger.error("Failed to lock %s: %s", path, e)
+            self._ensure_csv_headers_unlocked(path)
+            _append_line(path, _PENDING_LINES.get(path, b"") + line, is_csv=True)
+            _PENDING_LINES.pop(path, None)
+
+    def log_scan(self, entry: dict[str, Any]) -> bool:
         """Record a scan event to JSONL and CSV log files.
+
+        The caller holds ``operations.lock``: on Windows two processes that append
+        at the same moment can overwrite each other's record. A CSV row that cannot
+        be written now is written before the next one.
 
         Args:
             entry: Log record dictionary.
+
+        Returns:
+            True if the record is in ``history.jsonl``. Errors are logged, never
+            raised, because the document has already been moved.
         """
         record = dict(entry)
         now_utc = datetime.now(UTC)
@@ -150,27 +239,30 @@ class AuditLogger:
         )
 
         # Write to JSONL
+        recorded = False
         try:
-            self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.jsonl_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, default=str) + "\n")
+            self._append_jsonl((json.dumps(record, default=str) + "\n").encode("utf-8"))
+            recorded = True
         except (OSError, UnicodeError, TypeError, ValueError) as e:
             logger.error("Failed to append to history.jsonl: %s", e)
 
         # Write to CSV
-        csv_row = [
-            _sanitize_csv_cell(record.get(field_key, ""))
-            for _, field_key in CSV_FIELD_MAPPING
-        ]
+        csv_line = _csv_line(
+            [
+                _sanitize_csv_cell(record.get(field_key, ""))
+                for _, field_key in CSV_FIELD_MAPPING
+            ]
+        )
 
-        for target_csv in [self.csv_path, self.mirror_csv_path]:
+        # The mirror comes first: a new one starts as a copy of history.csv, which
+        # must not contain this record yet.
+        for target_csv in [self.mirror_csv_path, self.csv_path]:
             if target_csv:
-                lock_path = target_csv.parent / (target_csv.name + ".lock")
-                try:
-                    with interprocess_file_lock(lock_path):
-                        self._ensure_csv_headers_unlocked(target_csv)
-                        with open(target_csv, "a", newline="", encoding="utf-8") as f:
-                            writer = csv.writer(f)
-                            writer.writerow(csv_row)
-                except (OSError, UnicodeError) as e:
-                    logger.error("Failed to append to %s: %s", target_csv, e)
+                with _PENDING_LINES_LOCK:
+                    try:
+                        self._append_csv(target_csv, csv_line)
+                    except (OSError, UnicodeError) as e:
+                        waiting = _PENDING_LINES.get(target_csv, b"")
+                        _PENDING_LINES[target_csv] = waiting + csv_line
+                        logger.error("Failed to append to %s: %s", target_csv, e)
+        return recorded

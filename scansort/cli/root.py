@@ -2,12 +2,15 @@
 
 import importlib
 import logging
+import traceback
 from collections.abc import Callable
 
 from scansort.cli.args import CliArgs
 from scansort.cli.parser import build_parser
 from scansort.logging import configure_file_logging
 from scansort.platform.console import attach_parent_console
+
+logger = logging.getLogger(__name__)
 
 # Backward compatibility alias
 _attach_parent_console = attach_parent_console
@@ -73,12 +76,26 @@ def main_cli(args: list[str] | None = None) -> int:
     log_level = logging.DEBUG if cli_args.verbose else logging.INFO
     configure_file_logging(level=log_level)
 
-    if cli_args.self_update:
-        return _resolve_handler("handle_self_update")(cli_args.self_update)
+    command = "self-update" if cli_args.self_update else cli_args.command or "watch"
+    try:
+        if cli_args.self_update:
+            return _resolve_handler("handle_self_update")(cli_args.self_update)
 
-    command = cli_args.command or "watch"
-    if command == "help":
-        return _resolve_handler("handle_help")(parsed, parser=parser)
+        if command == "help":
+            return _resolve_handler("handle_help")(parsed, parser=parser)
 
-    handler_name = _COMMAND_TO_HANDLER.get(command, "handle_watch")
-    return _resolve_handler(handler_name)(parsed)
+        handler_name = _COMMAND_TO_HANDLER.get(command, "handle_watch")
+        return _resolve_handler(handler_name)(parsed)
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        raise  # The reader of the output, such as ``head``, has closed it: no defect.
+    except Exception:
+        from scansort.platform.secrets import redact_secrets_from_text
+
+        logger.error(
+            "Unhandled error in '%s': %s",
+            command,
+            redact_secrets_from_text(traceback.format_exc()),
+        )
+        raise

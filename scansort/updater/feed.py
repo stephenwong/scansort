@@ -5,7 +5,6 @@ import json
 import logging
 import urllib.request
 from dataclasses import dataclass
-from pathlib import Path
 
 from scansort.updater.installer import UpdateError
 
@@ -66,9 +65,17 @@ def installed_version() -> tuple[int, int, int] | None:
     return parse_version(__version__)
 
 
+def _open_url(request: urllib.request.Request, timeout: float):
+    """Open *request* with the current proxy settings.
+
+    ``urlopen`` keeps the proxy settings of its first call until the process ends.
+    """
+    return urllib.request.build_opener().open(request, timeout=timeout)
+
+
 def fetch_latest_release(
     url: str | None = None,
-    opener=urllib.request.urlopen,
+    opener=_open_url,
     timeout: float = REQUEST_TIMEOUT,
     user_agent: str = USER_AGENT,
 ) -> dict:
@@ -197,27 +204,20 @@ def check_for_updates(
     fetch_fn=None,
     available_fn=None,
 ) -> tuple[ReleaseInfo | None, str | None]:
-    """Check GitHub Releases for newer ScanSort versions.
+    """Check GitHub Releases for a version newer than the running build.
+
+    This only reports, so the last automatically installed version recorded in
+    ``app_dir`` does not hide a release: after going back to an older build the
+    newer one must be offered again.
 
     Returns:
         tuple[ReleaseInfo | None, str | None]: (release_info, error_message)
     """
-    from scansort.core.config import get_default_app_dir
-    from scansort.core.constants import UPDATE_STATE_FILENAME
-    from scansort.updater.state import applied_version
-
-    active_app_dir = Path(app_dir) if app_dir else get_default_app_dir()
-    state_path = active_app_dir / UPDATE_STATE_FILENAME
     fetcher = fetch_fn or fetch_latest_release
     evaluator = available_fn or available_update
     try:
         payload = fetcher()
-        release = evaluator(
-            payload,
-            installed_version(),
-            applied_version(state_path),
-        )
-        return release, None
+        return evaluator(payload, installed_version()), None
     except UpdateError as e:
         return None, str(e)
     except Exception as e:  # noqa: BLE001

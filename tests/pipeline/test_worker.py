@@ -2,6 +2,7 @@
 
 import queue
 import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -123,8 +124,6 @@ def test_worker_drains_item_enqueued_during_final_timeout():
 
 def test_worker_drains_item_racing_terminal_empty_check(tmp_path: Path):
     """F05: an item enqueued as the queue reports empty must still be drained."""
-    import time
-
     file_queue = queue.Queue()
     stop_event = threading.Event()
     processed: list[Path] = []
@@ -144,3 +143,22 @@ def test_worker_drains_item_racing_terminal_empty_check(tmp_path: Path):
     producer_thread.join(timeout=2.0)
 
     assert processed == [tmp_path / "late.pdf"]
+
+
+def test_worker_leaves_waiting_scans_for_the_next_start(tmp_path: Path):
+    """Exit finishes the scan in progress; the sweep at the next start finds the rest."""
+    file_queue = queue.Queue()
+    scans = [tmp_path / f"scan{i}.pdf" for i in range(5)]
+    for scan in scans:
+        file_queue.put(scan)
+    stop_event = threading.Event()
+    processed: list[Path] = []
+
+    def _process(item: Path) -> None:
+        stop_event.set()
+        processed.append(item)
+
+    run_pipeline_worker(_process, file_queue, stop_event, rate_limit_delay=0.0)
+
+    assert processed == scans[:1]
+    assert list(file_queue.queue) == scans[1:]

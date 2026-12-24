@@ -1,12 +1,23 @@
 """Unit tests for scansort.pdf_metadata module."""
 
 import io
+import re
 from pathlib import Path
 from unittest.mock import patch
 
+import img2pdf
 import pytest
+from PIL import Image
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import DecodedStreamObject, NameObject
+from pypdf.generic import (
+    ArrayObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    IndirectObject,
+    NameObject,
+    NullObject,
+    TextStringObject,
+)
 
 from scansort.document.metadata import process_pdf_metadata_and_rotation
 
@@ -408,3 +419,243 @@ def test_process_pdf_metadata_uses_pikepdf_not_pypdf(tmp_path: Path):
     reader = PdfReader(io.BytesIO(src.read_bytes()))
     assert reader.pages[0].rotation == 180
     assert reader.metadata.get("/Title") == "Utility Bill"
+
+
+def test_attachments_and_other_catalog_entries_are_kept(tmp_path: Path):
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.add_attachment("invoice.xml", b"<invoice/>")
+    writer.root_object[NameObject("/Lang")] = TextStringObject("en-AU")
+    writer.root_object[NameObject("/OCProperties")] = DictionaryObject(
+        {NameObject("/OCGs"): ArrayObject()}
+    )
+    pdf = tmp_path / "invoice.pdf"
+    writer.write(pdf)
+
+    process_pdf_metadata_and_rotation(pdf, title="Invoice", orientation_angle=90)
+
+    reader = PdfReader(pdf)
+    assert reader.metadata.title == "Invoice"
+    assert reader.attachments == {"invoice.xml": [b"<invoice/>"]}
+    assert reader.root_object["/Lang"] == "en-AU"
+    assert "/OCGs" in reader.root_object["/OCProperties"]
+
+
+@pytest.mark.parametrize("to_other_file", [False, True])
+def test_signed_pdf_is_kept_byte_for_byte(tmp_path: Path, to_other_file: bool):
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer._add_object(
+        DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Sig"),
+                NameObject("/ByteRange"): ArrayObject(),
+            }
+        )
+    )
+    source = tmp_path / "contract.pdf"
+    writer.write(source)
+    signed = source.read_bytes()
+    target = tmp_path / "filed.pdf" if to_other_file else source
+
+    result = process_pdf_metadata_and_rotation(
+        source, output_path=target, title="Contract", orientation_angle=180
+    )
+
+    assert result == target
+    assert target.read_bytes() == signed
+
+
+def _pdf_with_xmp(path: Path, packet: str, encoding: str = "utf-8") -> Path:
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    stream = DecodedStreamObject()
+    stream.set_data(packet.encode(encoding))
+    writer.root_object[NameObject("/Metadata")] = writer._add_object(stream)
+    writer.write(path)
+    return path
+
+
+_RDF = 'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"'
+_DC = 'xmlns:dc="http://purl.org/dc/elements/1.1/"'
+_OLD_TITLE = (
+    '<dc:title><rdf:Alt><rdf:li xml:lang="x-default">Old</rdf:li></rdf:Alt></dc:title>'
+)
+
+
+def test_xmp_with_one_block_per_schema_stays_well_formed(tmp_path: Path):
+    """Ghostscript declares the dc prefix only on the block that uses it."""
+    pdf = _pdf_with_xmp(
+        tmp_path / "report.pdf",
+        f'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF {_RDF}>'
+        '<rdf:Description rdf:about="" xmlns:pdf="http://ns.adobe.com/pdf/1.3/">'
+        "<pdf:Producer>Example</pdf:Producer></rdf:Description>"
+        f'<rdf:Description rdf:about="" {_DC}>{_OLD_TITLE}<dc:creator><rdf:Seq>'
+        "<rdf:li>Original Author</rdf:li></rdf:Seq></dc:creator></rdf:Description>"
+        "</rdf:RDF></x:xmpmeta>",
+    )
+
+    process_pdf_metadata_and_rotation(pdf, title="New\fTitle", subject="Summary")
+
+    reader = PdfReader(pdf)
+    assert list(reader.xmp_metadata.dc_title) == ["x-default"]
+    assert reader.xmp_metadata.dc_title["x-default"].startswith("New")
+    assert reader.xmp_metadata.dc_creator == ["Original Author"]
+    assert reader.root_object["/Metadata"].get_data().count(b"<dc:title>") == 1
+
+
+@pytest.mark.parametrize(
+    ("declaration", "wrapper", "encoding"),
+    [
+        ("", "xmpMM:Pantry", "utf-8"),
+        ('<?xml version="1.0" encoding="Shift_JIS"?>', "", "shift_jis"),
+        ('<?xml version="1.0" encoding="x-unknown"?>', "", "utf-8"),
+    ],
+    ids=["nested_title", "shift_jis", "unknown_encoding"],
+)
+def test_unusual_xmp_is_replaced_instead_of_failing(
+    tmp_path: Path, declaration: str, wrapper: str, encoding: str
+):
+    title = f"<{wrapper}>{_OLD_TITLE}</{wrapper}>" if wrapper else _OLD_TITLE
+    pdf = _pdf_with_xmp(
+        tmp_path / "unusual.pdf",
+        f'{declaration}<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF {_RDF}>'
+        f'<rdf:Description rdf:about="" {_DC} '
+        'xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/">'
+        f"{title}</rdf:Description></rdf:RDF></x:xmpmeta>",
+        encoding,
+    )
+
+    process_pdf_metadata_and_rotation(pdf, title="New Title")
+
+    reader = PdfReader(pdf)
+    assert reader.xmp_metadata.dc_title == {"x-default": "New Title"}
+    stream = reader.root_object["/Metadata"]
+    assert (stream["/Type"], stream["/Subtype"]) == ("/Metadata", "/XML")
+
+
+@pytest.mark.parametrize("damage", ["not a stream", "cannot be unpacked"])
+def test_xmp_that_cannot_be_read_is_replaced(tmp_path: Path, damage: str):
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    if damage == "not a stream":
+        packet = DictionaryObject({NameObject("/Type"): NameObject("/Metadata")})
+    else:
+        packet = DecodedStreamObject()
+        packet.set_data(b"these bytes are not compressed")
+        packet[NameObject("/Filter")] = NameObject("/FlateDecode")
+    writer.root_object[NameObject("/Metadata")] = writer._add_object(packet)
+    pdf = tmp_path / "damaged_xmp.pdf"
+    writer.write(pdf)
+
+    process_pdf_metadata_and_rotation(
+        pdf, title="New Title", subject="Summary", keywords=["Bills"]
+    )
+
+    reader = PdfReader(pdf)
+    assert len(reader.pages) == 1
+    assert reader.metadata.title == "New Title"
+    assert reader.xmp_metadata.dc_title == {"x-default": "New Title"}
+    assert reader.xmp_metadata.dc_description == {"x-default": "Summary"}
+    assert reader.xmp_metadata.pdf_keywords == "Bills"
+
+
+def _damaged_pdf(path: Path, damage: str) -> Path:
+    """Create a 3-page PDF with a damaged page entry or page tree."""
+    writer = PdfWriter()
+    for _ in range(3):
+        writer.add_blank_page(width=72, height=72)
+    if damage == "syntax error":
+        writer.write(path)
+        data = path.read_bytes()
+        end = data.index(b">>\nendobj", data.index(b"/Type /Page\n"))
+        path.write_bytes(data[:end] + b">7" + data[end + 2 :])
+        assert len(PdfReader(path).pages) == 3  # only qpdf drops the page
+        return path
+    if damage == "wrong type":
+        writer.pages[1][NameObject("/Type")] = NameObject("/Qage")
+    elif damage == "page missing":
+        writer._objects[writer.pages[1].indirect_reference.idnum - 1] = NullObject()
+    else:
+        writer.root_object["/Pages"][NameObject("/Kids")] = ArrayObject()
+    writer.write(path)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("damage", "message"),
+    [
+        ("syntax error", "2 of 3 pages"),
+        ("wrong type", "2 of 3 pages"),
+        ("page missing", "2 of 3 pages"),
+        ("no pages", "0 of 3 pages"),
+    ],
+)
+def test_pdf_that_would_lose_pages_is_rejected_unchanged(
+    tmp_path: Path, damage: str, message: str
+):
+    pdf = _damaged_pdf(tmp_path / "damaged.pdf", damage)
+    original = pdf.read_bytes()
+
+    with pytest.raises(ValueError, match=message):
+        process_pdf_metadata_and_rotation(pdf, title="Statement")
+
+    assert pdf.read_bytes() == original
+
+
+def test_pdf_with_an_unusable_page_count_is_rejected_unchanged(tmp_path: Path):
+    """Without the count nobody can tell whether a page would get lost."""
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.root_object["/Pages"][NameObject("/Count")] = TextStringObject("one")
+    pdf = tmp_path / "statement.pdf"
+    writer.write(pdf)
+    original = pdf.read_bytes()
+
+    with pytest.raises(ValueError, match="unreadable PDF statement.pdf"):
+        process_pdf_metadata_and_rotation(pdf, title="Statement")
+
+    assert pdf.read_bytes() == original
+
+
+def test_broken_annotations_do_not_stop_processing(tmp_path: Path):
+    writer = PdfWriter()
+    for _ in range(2):
+        writer.add_blank_page(width=72, height=72)
+    annotations = NameObject("/Annots")
+    writer.pages[0][annotations] = ArrayObject([NullObject()])
+    writer.pages[1][annotations] = ArrayObject([IndirectObject(999, 0, writer)])
+    pdf = tmp_path / "annotated.pdf"
+    writer.write(pdf)
+
+    process_pdf_metadata_and_rotation(pdf, title="Contract", orientation_angle=90)
+
+    reader = PdfReader(pdf)
+    assert reader.metadata.title == "Contract"
+    assert [page.rotation for page in reader.pages] == [90, 90]
+
+
+@pytest.mark.parametrize(
+    "target", [rb"/Im0", rb"/Contents"], ids=["picture", "content"]
+)
+def test_pdf_that_would_lose_page_content_is_rejected_unchanged(
+    tmp_path: Path, target: bytes
+):
+    """qpdf keeps the page, but drops an object of it that pypdf still reads."""
+    scans = []
+    for colour in ("red", "green", "blue"):
+        buffer = io.BytesIO()
+        Image.new("RGB", (300, 400), colour).save(buffer, "JPEG")
+        scans.append(buffer.getvalue())
+    data = img2pdf.convert(scans)
+    number = re.findall(target + rb" (\d+) 0 R", data)[1]
+    header = re.search(rb"\n" + number + rb" 0 obj", data)
+    original = data[: header.end() - 1] + b"k" + data[header.end() :]
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(original)
+    assert [len(page.images) for page in PdfReader(pdf).pages] == [1, 1, 1]
+
+    with pytest.raises(ValueError, match="page 2 would lose content"):
+        process_pdf_metadata_and_rotation(pdf, title="Statement")
+
+    assert pdf.read_bytes() == original

@@ -10,6 +10,7 @@ from scansort.platform.console import (
     STD_ERROR_HANDLE,
     STD_OUTPUT_HANDLE,
     attach_parent_console,
+    detach_parent_console,
 )
 
 
@@ -20,13 +21,17 @@ def _fake_console_api(
     stdout_handle=11,
     stderr_handle=12,
 ):
-    """Fake a frozen windowed Windows build running under a parent console."""
+    """Fake a frozen windowed Windows build running under a parent console.
+
+    Like the real one, it starts without standard streams.
+    """
     import scansort.platform.console as console_module
 
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
-    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setattr(console_module, "_console_streams", [])
 
     fake_ctypes = MagicMock()
     kernel32 = fake_ctypes.WinDLL.return_value
@@ -85,19 +90,17 @@ def test_attach_parent_console_silent_without_parent_console(monkeypatch):
     kernel32, fake_msvcrt, opened, attach = _fake_console_api(
         monkeypatch, attach_result=0
     )
-    real_out = sys.stdout
 
     assert attach() is None
     kernel32.AttachConsole.assert_called_once_with(ATTACH_PARENT_PROCESS)
     kernel32.GetStdHandle.assert_not_called()
     fake_msvcrt.open_osfhandle.assert_not_called()
     assert opened == []
-    assert sys.stdout is real_out
+    assert sys.stdout is None
 
 
 def test_attach_parent_console_binds_stdout_and_stderr(monkeypatch):
     kernel32, fake_msvcrt, opened, attach = _fake_console_api(monkeypatch)
-    original_out, original_err = sys.stdout, sys.stderr
 
     assert attach() is None
     kernel32.AttachConsole.assert_called_once_with(ATTACH_PARENT_PROCESS)
@@ -114,19 +117,18 @@ def test_attach_parent_console_binds_stdout_and_stderr(monkeypatch):
         (100, "w", {"encoding": "cp437", "buffering": 1}),
         (101, "w", {"encoding": "cp437", "buffering": 1}),
     ]
-    assert sys.stdout is not original_out
-    assert sys.stderr is not original_err
+    assert sys.stdout is not None
+    assert sys.stderr is not None
 
 
 def test_attach_parent_console_skips_missing_stdout_handle(monkeypatch):
     _, fake_msvcrt, opened, attach = _fake_console_api(monkeypatch, stdout_handle=0)
-    original_out, original_err = sys.stdout, sys.stderr
 
     assert attach() is None
     assert fake_msvcrt.open_osfhandle.call_args_list == [call(12, os.O_WRONLY)]
     assert opened == [(100, "w", {"encoding": "cp437", "buffering": 1})]
-    assert sys.stdout is original_out
-    assert sys.stderr is not original_err
+    assert sys.stdout is None
+    assert sys.stderr is not None
 
 
 def test_attach_parent_console_falls_back_to_utf8_without_codepage(monkeypatch):
@@ -144,11 +146,10 @@ def test_attach_parent_console_swallows_win32_api_failures(monkeypatch):
 
     _, _, _, attach = _fake_console_api(monkeypatch)
     console_module.ctypes.WinDLL.side_effect = OSError(5, "access denied")
-    original_out, original_err = sys.stdout, sys.stderr
 
     assert attach() is None
-    assert sys.stdout is original_out
-    assert sys.stderr is original_err
+    assert sys.stdout is None
+    assert sys.stderr is None
 
 
 def test_attach_parent_console_swallows_closed_stdout(monkeypatch):
@@ -172,6 +173,7 @@ def test_attach_parent_console_closes_fd_when_fdopen_fails(monkeypatch):
     monkeypatch.setattr(_sys, "frozen", True, raising=False)
     monkeypatch.setattr(_sys, "platform", "win32")
     monkeypatch.setattr(_sys, "stdout", None)
+    monkeypatch.setattr(_sys, "stderr", None)
 
     opened = []
 
@@ -197,3 +199,58 @@ def test_attach_parent_console_closes_fd_when_fdopen_fails(monkeypatch):
 
     attach_parent_console()
     assert closed == [42, 42]
+
+
+def test_attach_parent_console_keeps_redirected_output(monkeypatch):
+    """``ScanSort.exe history --json > out.json`` must go on writing to the file."""
+    kernel32, _, opened, attach = _fake_console_api(monkeypatch)
+    kernel32.GetStdHandle.side_effect = {
+        STD_OUTPUT_HANDLE: 11,
+        STD_ERROR_HANDLE: 12,
+    }.get
+    redirected = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", redirected)
+
+    attach()
+    assert sys.stdout is redirected
+    assert kernel32.GetStdHandle.call_args_list == [call(STD_ERROR_HANDLE)]
+    assert len(opened) == 1
+    assert sys.stderr is not None
+
+
+def test_detach_parent_console_leaves_the_console(monkeypatch):
+    kernel32, _, _, attach = _fake_console_api(monkeypatch)
+    attach()
+    bound = [sys.stdout, sys.stderr]
+    kernel32.FreeConsole.side_effect = lambda: closed.extend(s.closed for s in bound)
+    closed: list[bool] = []
+
+    detach_parent_console()
+    assert closed == [True, True]  # nothing can write to the console any more
+    kernel32.FreeConsole.assert_called_once_with()
+    assert sys.stdout is None
+    assert sys.stderr is None
+
+
+def test_detach_parent_console_keeps_redirected_output(monkeypatch):
+    kernel32, _, _, attach = _fake_console_api(monkeypatch)
+    redirected = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", redirected)
+    attach()
+
+    detach_parent_console()
+    kernel32.FreeConsole.assert_called_once_with()
+    assert sys.stdout is redirected
+    assert not redirected.closed
+    assert sys.stderr is None
+
+
+def test_detach_parent_console_noop_when_not_frozen(monkeypatch):
+    kernel32, _, _, _ = _fake_console_api(monkeypatch)
+    monkeypatch.delattr(sys, "frozen")
+    redirected = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", redirected)
+
+    detach_parent_console()
+    kernel32.FreeConsole.assert_not_called()
+    assert sys.stdout is redirected

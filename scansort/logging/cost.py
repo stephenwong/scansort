@@ -1,5 +1,6 @@
 """Gemini API token usage accounting and estimated cost calculation."""
 
+import math
 from dataclasses import dataclass
 
 
@@ -33,6 +34,10 @@ _MODEL_PRICING_TABLE: dict[str, ModelPricing] = {
 # Standard default rate for unrecognized models (uses default Flash-Lite pricing)
 _DEFAULT_PRICING = _FLASH_LITE_35_PRICING
 
+# Rate that releases 0.3.0 to 2.0.0 applied to every model; it was too low, and
+# their history rows still hold estimates made with it.
+_RETIRED_PRICING = ModelPricing(input_per_m=0.075, output_per_m=0.30)
+
 
 def get_model_pricing(model: str) -> ModelPricing:
     """Return the input, output, and cached-input pricing per million tokens for a Gemini model."""
@@ -46,6 +51,19 @@ def get_model_pricing(model: str) -> ModelPricing:
             return pricing
 
     return _DEFAULT_PRICING
+
+
+def is_retired_estimate(
+    cost: float, prompt_tokens: int, candidates_tokens: int
+) -> bool:
+    """Return True when a stored cost was calculated with the retired rate."""
+    if not prompt_tokens and not candidates_tokens:
+        return False
+    retired_cost = (
+        prompt_tokens * _RETIRED_PRICING.input_per_m
+        + candidates_tokens * _RETIRED_PRICING.output_per_m
+    ) / 1_000_000
+    return math.isclose(cost, retired_cost, rel_tol=1e-9)
 
 
 def calculate_gemini_cost(

@@ -57,14 +57,10 @@ def test_undo_removes_misfiled_vector(tmp_path: Path):
     store = _indexed_store(tmp_path, sha)
     assert store.count() == 1
     assert undo_last_move(jsonl_path) is not None
-    assert MemoryStore(memory_db_path_for(tmp_path)).count() == 0
-
-
-def test_undo_disabled_keeps_vector(tmp_path: Path):
-    jsonl_path, sha = _setup_undo(tmp_path)
-    _indexed_store(tmp_path, sha)
-    assert undo_last_move(jsonl_path, memory_enabled=False) is not None
-    assert MemoryStore(memory_db_path_for(tmp_path)).count() == 1
+    store = MemoryStore(memory_db_path_for(tmp_path))
+    assert store.count() == 0
+    # An undo is no decision to forget: the history may still be learned.
+    assert store.needs_backfill() is True
 
 
 def test_undo_without_memory_db_succeeds_and_creates_nothing(tmp_path: Path):
@@ -95,7 +91,8 @@ def test_undo_without_sha_skips_memory(tmp_path: Path):
     assert undo_last_move(jsonl_path) is not None
 
 
-def test_run_undo_honours_disabled_flag(tmp_path: Path):
+def test_run_undo_removes_vector_while_memory_is_off(tmp_path: Path):
+    """Once memory is on again, the wrong filing must not steer a scan."""
     app_dir = tmp_path / "app"
     app_dir.mkdir()
     inbox = tmp_path / "Inbox"
@@ -128,7 +125,7 @@ def test_run_undo_honours_disabled_flag(tmp_path: Path):
     )
     result = run_undo(cfg, app_dir=app_dir)
     assert result.success is True
-    assert MemoryStore(memory_db_path_for(app_dir)).count() == 1
+    assert MemoryStore(memory_db_path_for(app_dir)).count() == 0
 
 
 def test_run_undo_removes_vector_when_enabled(tmp_path: Path):
@@ -161,3 +158,19 @@ def test_run_undo_removes_vector_when_enabled(tmp_path: Path):
     result = run_undo(cfg, app_dir=app_dir)
     assert result.success is True
     assert MemoryStore(memory_db_path_for(app_dir)).count() == 0
+
+
+def test_undo_of_a_review_filing_removes_its_example(tmp_path: Path):
+    """The user chose the folder, but has taken the document out of it again."""
+    jsonl_path, sha = _setup_undo(tmp_path)
+    reviewed = json.loads(jsonl_path.read_text(encoding="utf-8")) | {
+        "status": "REVIEWED",
+        "original_path": str(tmp_path / "Documents" / "_Review_Needed" / "scan.pdf"),
+    }
+    _write_history(jsonl_path, reviewed)
+    store = MemoryStore(memory_db_path_for(tmp_path))
+    store.index_record(reviewed)
+    assert [row["sha256"] for row in store.list_examples()] == [sha]
+
+    assert undo_last_move(jsonl_path) is not None
+    assert store.list_examples() == []

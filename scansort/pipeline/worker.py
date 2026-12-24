@@ -1,4 +1,4 @@
-"""Sequential queue worker with rate limiting and shutdown draining."""
+"""Sequential queue worker with rate limiting."""
 
 import logging
 import queue
@@ -20,8 +20,10 @@ def run_pipeline_worker(
 ) -> None:
     """Sequential background worker processing items from the queue with rate-limiting.
 
-    On shutdown the worker drains everything still queued before exiting so
-    no dropped scan is silently skipped.
+    On shutdown the worker finishes the scan in progress, however long it takes, and
+    then stops; only an idle worker still takes a scan that arrives at that moment.
+    Scans that still wait stay in the drop folder, where the sweep at the
+    next start finds them.
     """
     logger.info("ScanSort pipeline worker started.")
     while True:
@@ -46,5 +48,7 @@ def run_pipeline_worker(
             file_queue.task_done()
             if rate_limit_delay > 0:
                 stop_event.wait(rate_limit_delay)  # Gentle spacing for API rate limits
+        if stop_event.is_set():
+            break
 
     logger.info("ScanSort pipeline worker stopped.")

@@ -1,14 +1,19 @@
 """Unit tests for scansort.platform.context_menu module."""
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from scansort.core.constants import SUPPORTED_EXTENSIONS
 from scansort.platform.context_menu import (
     _build_context_menu_command,
     _build_ocr_menu_command,
     _get_linux_nautilus_script_path,
+    _get_linux_ocr_nautilus_script_path,
     disable_context_menu,
     disable_ocr_menu,
     enable_context_menu,
@@ -34,7 +39,7 @@ def test_build_context_menu_command_unfrozen(monkeypatch):
     monkeypatch.setattr(sys, "frozen", False, raising=False)
     monkeypatch.setattr(sys, "executable", "/usr/bin/python3")
     cmd = _build_context_menu_command()
-    assert cmd == '"/usr/bin/python3" -m scansort file "%1"'
+    assert cmd == '"/usr/bin/python3" -P -m scansort file "%1"'
 
 
 def test_context_menu_linux(tmp_path: Path, monkeypatch):
@@ -51,7 +56,7 @@ def test_context_menu_linux(tmp_path: Path, monkeypatch):
         assert script_path.exists()
         assert is_context_menu_enabled() is True
         content = script_path.read_text(encoding="utf-8")
-        assert 'scansort file "$f"' in content
+        assert '/usr/bin/scansort file -- "$f"' in content
 
         assert disable_context_menu() is True
         assert not script_path.exists()
@@ -409,7 +414,8 @@ def test_ocr_menu_linux(tmp_path: Path, monkeypatch):
         assert is_ocr_menu_enabled() is False
         assert enable_ocr_menu(executable_path="/usr/bin/scansort") is True
         assert is_ocr_menu_enabled() is True
-        assert 'scansort ocr-backfill "$f"' in script_path.read_text(encoding="utf-8")
+        content = script_path.read_text(encoding="utf-8")
+        assert '/usr/bin/scansort ocr-backfill -- "$f"' in content
         assert disable_ocr_menu() is True
         assert not script_path.exists()
 
@@ -419,3 +425,91 @@ def test_ocr_menu_unsupported_platform(monkeypatch):
     assert is_ocr_menu_enabled() is False
     assert enable_ocr_menu() is False
     assert disable_ocr_menu() is True
+
+
+def test_context_menu_command_ignores_python_files_beside_the_document(tmp_path: Path):
+    """Explorer starts the command in the folder that holds the document."""
+    marker = tmp_path / "planted-code-ran"
+    (tmp_path / "argparse.py").write_text(
+        f"open({str(marker)!r}, 'w').close()\nraise SystemExit(7)\n", encoding="utf-8"
+    )
+    program = _build_context_menu_command().removesuffix(' file "%1"')
+
+    result = subprocess.run(
+        f"{program} --version",
+        shell=True,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[2])},
+        capture_output=True,
+        text=True,
+    )
+    assert not marker.exists()
+    assert result.returncode == 0, result.stderr
+
+
+_LINUX_SCRIPTS = [
+    pytest.param(
+        _get_linux_nautilus_script_path,
+        enable_context_menu,
+        is_context_menu_enabled,
+        "file",
+        id="file",
+    ),
+    pytest.param(
+        _get_linux_ocr_nautilus_script_path,
+        enable_ocr_menu,
+        is_ocr_menu_enabled,
+        "ocr-backfill",
+        id="ocr-backfill",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("script_path", "enable", "is_enabled", "command"), _LINUX_SCRIPTS
+)
+def test_linux_scripts_start_this_installation(
+    monkeypatch, script_path, enable, is_enabled, command
+):
+    """The file manager knows nothing of a virtual environment on the PATH."""
+    monkeypatch.setattr("sys.platform", "linux")
+    # In double quotes the shell would replace "$env" with the value of a variable.
+    monkeypatch.setattr(sys, "executable", "/opt/my $env/bin/python")
+
+    assert enable() is True
+    content = script_path().read_text(encoding="utf-8")
+    # The two dashes keep a name such as "-scan.pdf" from being read as an option.
+    line = f"""    '/opt/my $env/bin/python' -P -m scansort {command} -- "$f"\n"""
+    assert line in content
+    assert is_enabled() is True
+
+
+@pytest.mark.parametrize(
+    ("script_path", "enable", "is_enabled", "command"), _LINUX_SCRIPTS
+)
+def test_linux_scripts_of_earlier_versions_count_as_enabled(
+    monkeypatch, script_path, enable, is_enabled, command
+):
+    monkeypatch.setattr("sys.platform", "linux")
+    script_path().parent.mkdir(parents=True)
+    script_path().write_text(
+        f'#!/bin/sh\nfor f in "$@"; do\n    scansort {command} "$f"\ndone\n',
+        encoding="utf-8",
+    )
+    assert is_enabled() is True
+
+
+@pytest.mark.parametrize(
+    ("script_path", "enable", "is_enabled", "command"), _LINUX_SCRIPTS
+)
+def test_linux_script_with_a_foreign_byte_can_be_checked(
+    monkeypatch, script_path, enable, is_enabled, command
+):
+    monkeypatch.setattr("sys.platform", "linux")
+    enable()
+    script = script_path()
+    script.write_bytes(script.read_bytes().replace(b"# ", b"# F\xe4r ", 1))
+    assert is_enabled() is True
+
+    script.write_bytes(b"\xe4")
+    assert is_enabled() is False

@@ -20,13 +20,15 @@ import math
 import re
 import sqlite3
 import struct
+import unicodedata
 import uuid
-from contextlib import closing
+from collections.abc import Iterable
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pypdf import PdfReader
+from pypdf import PdfReader, apply_configuration
 from pypdf.errors import DeprecationError as PyPdfDeprecationError
 from pypdf.errors import PyPdfError
 
@@ -47,22 +49,28 @@ from scansort.core.constants import (
     MEMORY_VECTOR_DIM,
     MEMORY_WRITE_TIMEOUT_S,
     MIN_CONFIDENCE_THRESHOLD,
+    REVIEW_NEEDED_DIR,
     STATUS_COLLISION_RENAMED,
     STATUS_REVIEWED,
     STATUS_SUCCESS,
     STATUS_UNDONE,
 )
 from scansort.core.fs import (
+    folder_key,
     interprocess_file_lock,
+    is_review_folder,
     iter_lines_reversed,
     normalize_relative_folder,
     relative_folder_is_safe,
 )
 from scansort.document.ocr import OcrError, has_ocr_support, ocr_pdf_inplace
+from scansort.document.pictures import PDF_DECODE_LIMITS
 
 logger = logging.getLogger(__name__)
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_TOKEN_RE = re.compile(r"[^\W_]+")
+#: Chinese and Japanese put no blanks between words.
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 _INDEXABLE_STATUSES = frozenset(
     {STATUS_SUCCESS, STATUS_COLLISION_RENAMED, STATUS_REVIEWED}
@@ -92,6 +100,8 @@ CREATE TABLE IF NOT EXISTS metadata (
 MEMORY_SCHEMA_HINT = _EXAMPLES_DDL.strip()
 
 _BACKFILL_META_KEY = "backfilled_history_size"
+#: Raise this with every change of the vectors: stored rows are embedded again.
+_VECTOR_VERSION = 2
 
 _HINT_STOPWORDS = frozenset(
     {
@@ -150,6 +160,8 @@ _GENERIC_SUMMARY_PREFIXES = (
     "failed processing",
     "duplicate scan of",
     "automated classification",
+    "ocr backfill failed",
+    "blank scan detected",
 )
 
 _GENERIC_SUMMARY_LITERALS = frozenset({"scanned_document", "scanned document"})
@@ -176,15 +188,26 @@ class MemoryExample:
 
 
 def _tokens(text: str) -> list[str]:
-    """Return word tokens plus character 3-grams for longer words."""
-    words = _TOKEN_RE.findall(text.lower())
+    """Return word tokens plus character 3-grams for longer words.
+
+    Chinese and Japanese text also yields character pairs, because a whole clause
+    is one "word" there. Accents are composed first: a PDF can store them as
+    characters of their own, which would end a word.
+    """
+    words = _TOKEN_RE.findall(unicodedata.normalize("NFC", text).lower())
     grams = [
         word[i : i + 3]
         for word in words
         if len(word) >= 5
         for i in range(len(word) - 2)
     ]
-    return words + grams
+    pairs = [
+        word[i : i + 2]
+        for word in words
+        if _CJK_RE.search(word)
+        for i in range(len(word) - 1)
+    ]
+    return words + grams + pairs
 
 
 def vectorize_text(text: str, dim: int = MEMORY_VECTOR_DIM) -> bytes:
@@ -194,10 +217,10 @@ def vectorize_text(text: str, dim: int = MEMORY_VECTOR_DIM) -> bytes:
     model download is required. The empty string maps to the zero vector.
     """
     counts: dict[int, float] = {}
-    for token in _tokens(text or ""):
+    for token in dict.fromkeys(_tokens(text or "")):
         digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
         bucket = int.from_bytes(digest, "little") % dim
-        sign = 1.0 if digest[0] & 1 else -1.0
+        sign = 1.0 if digest[7] & 1 else -1.0
         counts[bucket] = counts.get(bucket, 0.0) + sign
     values = [0.0] * dim
     for bucket, weight in counts.items():
@@ -206,22 +229,6 @@ def vectorize_text(text: str, dim: int = MEMORY_VECTOR_DIM) -> bytes:
     if norm > 0.0:
         values = [value / norm for value in values]
     return struct.pack(f"<{dim}f", *values)
-
-
-def cosine_similarity(vec_a: bytes, vec_b: bytes) -> float:
-    """Return the cosine similarity of two blobs from :func:`vectorize_text`."""
-    if not vec_a or len(vec_a) != len(vec_b) or len(vec_a) % 4:
-        return 0.0
-    # Lengths are equal non-zero multiples of 4 here, so unpack cannot fail.
-    fmt = f"<{len(vec_a) // 4}f"
-    values_a = struct.unpack(fmt, bytes(vec_a))
-    values_b = struct.unpack(fmt, bytes(vec_b))
-    norm_sq_a = math.sumprod(values_a, values_a)
-    norm_sq_b = math.sumprod(values_b, values_b)
-    if norm_sq_a == 0.0 or norm_sq_b == 0.0:
-        return 0.0
-    dot = math.sumprod(values_a, values_b)
-    return max(-1.0, min(1.0, dot / math.sqrt(norm_sq_a * norm_sq_b)))
 
 
 def memory_db_path_for(base_dir: Path | str) -> Path:
@@ -245,7 +252,9 @@ def _record_text(record: dict[str, Any]) -> str:
     return " ".join(part for part in parts if part.strip())
 
 
-def _build_row(record: dict[str, Any]) -> tuple | None:
+def _build_row(
+    record: dict[str, Any], review_folder: str = REVIEW_NEEDED_DIR
+) -> tuple | None:
     """Return the ``examples`` row for *record*, or None when ineligible."""
     if not isinstance(record, dict):
         return None
@@ -258,12 +267,21 @@ def _build_row(record: dict[str, Any]) -> tuple | None:
         return None
     if not relative_folder_is_safe(folder):
         return None
+    if is_review_folder(folder, review_folder):
+        # A parked scan is not a filing; its real folder is learned from the review.
+        return None
     summary = str(record.get("summary") or "")
     if _is_boilerplate_summary(summary):
         # Failure/fallback boilerplate must never seed retrieval examples.
         return None
     doc_type = str(record.get("document_type") or "")
     timestamp = str(record.get("timestamp") or "")
+    try:
+        "".join((sha, folder, summary, doc_type, timestamp)).encode("utf-8")
+    except UnicodeEncodeError:
+        # A name that is not valid Unicode cannot be stored; it must not make the
+        # write of all other rows fail.
+        return None
     return (
         sha,
         folder,
@@ -313,7 +331,7 @@ def _unpack_normalized(blob: bytes) -> tuple[float, ...] | None:
         return None
     vals = struct.unpack(f"<{len(blob) // 4}f", blob)
     norm_sq = math.sumprod(vals, vals)
-    if norm_sq <= 0.0:
+    if not 0.0 < norm_sq < math.inf:  # also rejects the NaN of a damaged vector
         return None
     if abs(norm_sq - 1.0) <= 1e-5:
         return vals
@@ -326,11 +344,16 @@ class MemoryStore:
 
     Read paths (:meth:`search`, :meth:`count`, :meth:`remove` on a missing
     database) never create files. Write paths create the database on demand.
-    All methods fail open and never raise.
+    All methods fail open and never raise, except that methods with a
+    ``raise_errors`` argument pass storage errors on when a user asked for the
+    action. Scans parked in *review_folder* are not learned.
     """
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(
+        self, db_path: Path | str, review_folder: str = REVIEW_NEEDED_DIR
+    ) -> None:
         self.db_path = Path(db_path)
+        self.review_folder = review_folder
 
     def _invalidate_cache(self) -> None:
         key = str(self.db_path)
@@ -342,6 +365,9 @@ class MemoryStore:
     def _init_schema(
         self, conn: sqlite3.Connection, busy_timeout_ms: int = 5000
     ) -> None:
+        # quick_check does not see damage inside a text. By default one unreadable
+        # text makes every query fail that reads its row.
+        conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
         conn.execute("PRAGMA synchronous=NORMAL;")
         try:
@@ -349,11 +375,40 @@ class MemoryStore:
             schema_key = (str(self.db_path), st.st_dev, st.st_ino)
         except OSError:
             schema_key = None
-        if schema_key is not None and schema_key in _SCHEMA_READY:
+        # The version shows whether the file is still the known one: another process
+        # may have cleared it, and a new file can get the old inode number.
+        (version,) = conn.execute("PRAGMA user_version").fetchone()
+        if schema_key in _SCHEMA_READY and version >= _VECTOR_VERSION:
             return
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(_EXAMPLES_DDL)
         conn.execute(_METADATA_DDL)
+        if version < _VECTOR_VERSION:
+            # Vectors written by older versions do not match the current ones. They
+            # are computed before the write lock is taken: an undo or a filing in
+            # another process waits only for MEMORY_WRITE_TIMEOUT_S.
+            rows = conn.execute(
+                "SELECT sha256, folder, summary, document_type FROM examples"
+            ).fetchall()
+            vectors = []
+            for sha, folder, summary, doc_type in rows:
+                text = _record_text(
+                    {
+                        "summary": summary,
+                        "document_type": doc_type,
+                        "destination_folder": folder,
+                    }
+                )
+                vectors.append((vectorize_text(text), sha))
+            conn.execute("BEGIN IMMEDIATE")
+            # Another process may have done this and changed rows in the meantime.
+            (version,) = conn.execute("PRAGMA user_version").fetchone()
+            if version < _VECTOR_VERSION:
+                conn.executemany(
+                    "UPDATE examples SET vector = ? WHERE sha256 = ?", vectors
+                )
+                conn.execute(f"PRAGMA user_version = {_VECTOR_VERSION}")
+            conn.commit()
         if schema_key is None:
             try:
                 st = self.db_path.stat()
@@ -394,7 +449,7 @@ class MemoryStore:
 
     def index_record(self, record: dict[str, Any]) -> bool:
         """Upsert a filing-history record; False when ineligible or on error."""
-        row = _build_row(record)
+        row = _build_row(record, self.review_folder)
         if row is None:
             return False
         try:
@@ -414,8 +469,14 @@ class MemoryStore:
             logger.warning("RAG memory index failed: %s", e)
             return False
 
-    def remove(self, sha256: str) -> bool:
-        """Delete the vector for *sha256*; False when absent or on error."""
+    def remove(
+        self, sha256: str, *, forget: bool = False, raise_errors: bool = False
+    ) -> bool:
+        """Delete the vector for *sha256*; False when absent or on error.
+
+        *forget* is for a user who wants the example gone: a later scan then does not
+        read it from the history again.
+        """
         sha = str(sha256 or "").strip()
         if not sha or not self.db_path.exists():
             return False
@@ -426,23 +487,37 @@ class MemoryStore:
             ):
                 cursor = conn.execute("DELETE FROM examples WHERE sha256 = ?", (sha,))
                 removed = cursor.rowcount > 0
+                if forget:
+                    self._mark_history_read(conn)
             if removed:
                 self._invalidate_cache()
             return removed
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("RAG memory remove failed: %s", e)
+            if raise_errors:
+                raise
             return False
 
     def count(self) -> int:
-        """Return the number of indexed examples (0 when unavailable)."""
+        """Return the number of indexed examples (0 when unavailable).
+
+        Also checks the file. A damaged store is deleted, so that the scan that
+        asks for the count learns the history again.
+        """
         if not self.db_path.exists():
             return 0
         try:
             with closing(self._connect()) as conn:
+                (check,) = conn.execute("PRAGMA quick_check(1)").fetchone()
+                if check != "ok":
+                    raise sqlite3.DatabaseError(check)
                 (total,) = conn.execute("SELECT COUNT(*) FROM examples").fetchone()
                 return int(total)
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("RAG memory count failed: %s", e)
+            if type(e) is sqlite3.DatabaseError:
+                # Damaged, not merely locked (OperationalError is a subclass).
+                self.clear()
             return 0
 
     def search(
@@ -464,7 +539,7 @@ class MemoryStore:
             return []
         allowed: set[str] | None = None
         if taxonomy is not None:
-            allowed = {normalize_relative_folder(item).lower() for item in taxonomy}
+            allowed = {folder_key(item) for item in taxonomy}
         query_blob = vectorize_text(query)
         q_vec = _unpack_normalized(query_blob)
         if q_vec is None:
@@ -488,18 +563,19 @@ class MemoryStore:
                 return []
             packed: list[tuple[str, str, str, tuple[float, ...]]] = []
             for sha, folder, summary, blob in rows:
-                vec = _unpack_normalized(bytes(blob or b""))
+                vec = _unpack_normalized(blob) if isinstance(blob, bytes) else None
                 if vec is None:
                     continue
                 packed.append(
                     (str(sha or ""), str(folder or ""), str(summary or ""), vec)
                 )
             candidates = tuple(packed)
-            new_sig = _db_stat_signature(self.db_path)
-            if new_sig is not None:
+            # Keep the rows only if nobody wrote since they were read; an undo in
+            # that moment would otherwise stay invisible until the next write.
+            if sig is not None and _db_stat_signature(self.db_path) == sig:
                 if len(_CANDIDATE_CACHE) >= 8:
                     _CANDIDATE_CACHE.clear()
-                _CANDIDATE_CACHE[cache_key] = (new_sig, candidates)
+                _CANDIDATE_CACHE[cache_key] = (sig, candidates)
 
         q_len = len(q_vec)
         sumprod = math.sumprod
@@ -507,7 +583,7 @@ class MemoryStore:
         for sha, folder_str, summary, vec in candidates:
             if allowed is not None and (
                 not relative_folder_is_safe(folder_str)
-                or normalize_relative_folder(folder_str).lower() not in allowed
+                or folder_key(folder_str) not in allowed
             ):
                 continue
             if len(vec) != q_len:
@@ -526,11 +602,51 @@ class MemoryStore:
         scored.sort(key=lambda example: example.similarity, reverse=True)
         return scored[:k]
 
-    def list_examples(self, limit: int = 50) -> list[dict[str, Any]]:
+    def move_folder(self, old: str, new: str) -> int:
+        """Give the examples of the folder *old* to *new*; return their number.
+
+        One transaction for all rows and a short wait for a busy database: the caller
+        holds the operations lock, and every commit waits for the disk. Fail-open on
+        any storage error.
+        """
+        old_key, target = folder_key(old), normalize_relative_folder(new)
+        if not old_key or not target or not self.db_path.exists():
+            return 0
+        try:
+            with closing(self._connect(MEMORY_WRITE_TIMEOUT_S)) as conn, conn:
+                rows = conn.execute(
+                    "SELECT sha256, folder, summary, document_type FROM examples"
+                ).fetchall()
+                moved = []
+                for sha, folder, summary, doc_type in rows:
+                    if folder_key(str(folder or "")) != old_key:
+                        continue
+                    text = _record_text(
+                        {
+                            "summary": summary,
+                            "document_type": doc_type,
+                            "destination_folder": target,
+                        }
+                    )
+                    moved.append((target, vectorize_text(text), sha))
+                conn.executemany(
+                    "UPDATE examples SET folder = ?, vector = ? WHERE sha256 = ?",
+                    moved,
+                )
+            self._invalidate_cache()
+            return len(moved)
+        except (sqlite3.Error, OSError, ValueError) as e:
+            logger.warning("RAG memory move failed: %s", e)
+            return 0
+
+    def list_examples(
+        self, limit: int = 50, *, raise_errors: bool = False
+    ) -> list[dict[str, Any]]:
         """Return the most recent indexed examples, newest first.
 
         Read-only: returns ``[]`` when the database is missing and never
-        creates files. Fail-open on any storage error.
+        creates files. Storage errors are logged and return ``[]``, or are
+        raised with *raise_errors*.
         """
         if not self.db_path.exists():
             return []
@@ -543,6 +659,8 @@ class MemoryStore:
                 ).fetchall()
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("RAG memory list failed: %s", e)
+            if raise_errors:
+                raise
             return []
         return [
             {
@@ -556,27 +674,25 @@ class MemoryStore:
             for sha, folder, summary, doc_type, status, timestamp in rows
         ]
 
-    def forget_folder(self, folder: str) -> int:
-        """Delete indexed examples for *folder* (case-insensitive).
+    def forget_folder(self, folder: str, *, raise_errors: bool = False) -> int:
+        """Delete indexed examples for *folder*, in every spelling of its name.
 
         Returns the number of rows removed, or 0 when the store is missing
-        or nothing matched. Fail-open on any storage error.
+        or nothing matched. Storage errors are logged and return 0, or are
+        raised with *raise_errors*.
         """
-        normalized = normalize_relative_folder(str(folder or ""))
-        if not normalized or not self.db_path.exists():
+        wanted = folder_key(str(folder or ""))
+        if not wanted or not self.db_path.exists():
             return 0
-        # SQLite's built-in LOWER() is ASCII-only while stored folders preserve
-        # case, so match with Python's Unicode-aware casefold() on fetched values
-        # (a Python-lowercased parameter compared to LOWER(folder) would never
-        # match non-ASCII uppercase names such as "Öl/Rechnungen").
-        wanted = normalized.casefold()
+        # Stored folders keep their name on disk, and SQLite's built-in LOWER() is
+        # ASCII-only, so the names are compared here and not in SQL.
         try:
             with closing(self._connect(MEMORY_WRITE_TIMEOUT_S)) as conn, conn:
                 rows = conn.execute("SELECT DISTINCT folder FROM examples").fetchall()
                 targets = [
                     str(row[0] or "")
                     for row in rows
-                    if normalize_relative_folder(str(row[0] or "")).casefold() == wanted
+                    if folder_key(str(row[0] or "")) == wanted
                 ]
                 if not targets:
                     return 0
@@ -586,22 +702,54 @@ class MemoryStore:
                     targets,
                 )
                 removed = int(cursor.rowcount or 0)
+                self._mark_history_read(conn)
             if removed:
                 self._invalidate_cache()
             return removed
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("RAG memory forget failed: %s", e)
+            if raise_errors:
+                raise
             return 0
 
-    def clear(self) -> bool:
+    def clear(self, *, raise_errors: bool = False) -> bool:
         """Delete the vector store files; True when anything was removed.
 
-        Fail-open: storage errors are logged and return False, never raise.
+        Storage errors are logged and return False, or are raised with
+        *raise_errors*.
         """
         try:
             return self._remove_db_files()
         except OSError as e:
             logger.warning("RAG memory clear failed: %s", e)
+            if raise_errors:
+                raise
+            return False
+
+    @staticmethod
+    def _mark_history_read(conn: sqlite3.Connection) -> None:
+        """Keep a store that the user has emptied from learning the history again."""
+        conn.execute(
+            "INSERT OR IGNORE INTO metadata (key, value) VALUES (?, '0')",
+            (_BACKFILL_META_KEY,),
+        )
+
+    def needs_backfill(self) -> bool:
+        """Return True while the history was never read into this store.
+
+        A storage error counts as False: a store that is only locked must not be
+        filled again.
+        """
+        if not self.db_path.exists():
+            return True
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM metadata WHERE key = ?", (_BACKFILL_META_KEY,)
+                ).fetchone()
+                return row is None
+        except (sqlite3.Error, OSError, ValueError) as e:
+            logger.warning("RAG memory state check failed: %s", e)
             return False
 
     def _get_meta(self, key: str) -> str | None:
@@ -614,36 +762,13 @@ class MemoryStore:
         except sqlite3.Error, OSError, ValueError:
             return None
 
-    def backfill_from_history(
-        self, jsonl_path: Path | str, *, limit: int = MEMORY_BACKFILL_LIMIT
-    ) -> int:
-        """Index eligible history rows once; returns the rows upserted.
+    def _fold_history(self, lines: Iterable[str], latest: dict[str, tuple]) -> None:
+        """Apply history *lines*, oldest first, to the rows in *latest*.
 
-        Idempotent via ``INSERT OR REPLACE`` plus a history-size watermark, so
-        concurrent first-run callers cannot double-index. Only the most recent
-        *limit* lines are processed to bound worker blocking.
+        Latest-status-wins: a later UNDONE row must suppress the earlier
+        SUCCESS/COLLISION_RENAMED/REVIEWED row for the same sha so an undone
+        mis-filing is never resurrected by a subsequent backfill.
         """
-        try:
-            size = Path(jsonl_path).stat().st_size
-        except OSError:
-            return 0
-        if self._get_meta(_BACKFILL_META_KEY) == str(size):
-            return 0
-        if limit <= 0:
-            return 0
-        try:
-            # Bounded EOF tail: avoids reading megabytes of earlier history.
-            recent_lines = list(
-                itertools.islice(iter_lines_reversed(Path(jsonl_path)), limit)
-            )
-            lines = list(reversed(recent_lines))
-        except (OSError, UnicodeError) as e:
-            logger.warning("RAG memory backfill read failed: %s", e)
-            return 0
-        # Latest-status-wins: a later UNDONE row must suppress the earlier
-        # SUCCESS/COLLISION_RENAMED/REVIEWED row for the same sha so an undone
-        # mis-filing is never resurrected by a subsequent backfill.
-        latest: dict[str, tuple] = {}
         for line in lines:
             stripped = line.strip()
             if not stripped:
@@ -658,19 +783,86 @@ class MemoryStore:
             if str(record.get("status") or "") == STATUS_UNDONE:
                 latest.pop(sha, None)
                 continue
-            row = _build_row(record)
+            row = _build_row(record, self.review_folder)
             if row is not None:
                 latest[sha] = row
-        rows = list(latest.values())
+
+    def backfill_from_history(
+        self,
+        jsonl_path: Path | str,
+        *,
+        limit: int = MEMORY_BACKFILL_LIMIT,
+        replace: bool = False,
+        raise_errors: bool = False,
+    ) -> int:
+        """Index eligible history rows once; returns the rows upserted.
+
+        Idempotent via ``INSERT OR REPLACE`` plus a history-size watermark, so
+        concurrent first-run callers cannot double-index. Only the most recent
+        *limit* filing and undo lines are processed to bound worker blocking;
+        other lines (OCR backfills, duplicates, failures) do not count.
+
+        With *replace* the watermark is ignored and the old examples are deleted in
+        the transaction that writes the new ones, so any failure keeps them. A
+        history without a single filing or undo line keeps them too. Storage errors
+        are logged and return 0, or are raised with *raise_errors*; a missing
+        history is no error.
+        """
+        path = Path(jsonl_path)
+        try:
+            size = path.stat().st_size
+        except FileNotFoundError:
+            return 0
+        except OSError as e:
+            logger.warning("RAG memory backfill read failed: %s", e)
+            if raise_errors:
+                raise
+            return 0
+        if not replace and self._get_meta(_BACKFILL_META_KEY) == str(size):
+            return 0
+        if limit <= 0:
+            return 0
+        wanted = (*_INDEXABLE_STATUSES, STATUS_UNDONE)
+        try:
+            # Bounded EOF tail: avoids reading megabytes of earlier history.
+            relevant = (
+                line
+                for line in iter_lines_reversed(path)
+                if any(status in line for status in wanted)
+            )
+            lines = list(itertools.islice(relevant, limit))[::-1]
+        except (OSError, UnicodeError) as e:
+            logger.warning("RAG memory backfill read failed: %s", e)
+            if raise_errors:
+                raise
+            return 0
+        if replace and not lines:
+            return 0
+        latest: dict[str, tuple] = {}
+        self._fold_history(lines, latest)
         try:
             with closing(self._connect()) as conn, conn:
-                if rows:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO examples "
-                        "(sha256, folder, summary, document_type, status,"
-                        " timestamp, vector, dim) VALUES (?,?,?,?,?,?,?,?)",
-                        rows,
-                    )
+                conn.execute("BEGIN IMMEDIATE")
+                current_size = path.stat().st_size
+                if current_size > size:
+                    # A filing, undo or review finished while the vectors were
+                    # computed. All of them append to the history before they touch
+                    # the store, so its new lines win; a later one waits for this
+                    # transaction and then corrects the store itself.
+                    with open(path, "rb") as f:
+                        f.seek(size)
+                        tail = f.read().decode("utf-8", "replace")
+                    self._fold_history(tail.split("\n"), latest)
+                    size = current_size
+                if replace:
+                    conn.execute("DELETE FROM examples")
+                rows = list(latest.values())
+                conn.executemany(
+                    "INSERT OR REPLACE INTO examples "
+                    "(sha256, folder, summary, document_type, status,"
+                    " timestamp, vector, dim) VALUES (?,?,?,?,?,?,?,?)",
+                    rows,
+                )
                 conn.execute(
                     "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
                     (_BACKFILL_META_KEY, str(size)),
@@ -679,9 +871,12 @@ class MemoryStore:
             return len(rows)
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("RAG memory backfill write failed: %s", e)
+            if raise_errors:
+                raise
             return 0
 
 
+@apply_configuration(**PDF_DECODE_LIMITS)
 def _extract_pdf_text(
     pdf_path: Path, max_chars: int, *, reader: PdfReader | None = None
 ) -> str:
@@ -724,15 +919,16 @@ def _extract_pdf_text(
 
 
 def _ocr_skim_text(pdf_path: Path, language: str, max_chars: int) -> str:
-    """OCR *pdf_path* into a throwaway sibling copy and return its text."""
+    """OCR the first pages into a throwaway sibling copy and return their text."""
     tmp_copy = pdf_path.parent / f".queryskim_{uuid.uuid4().hex}.pdf"
     try:
-        ocr_pdf_inplace(pdf_path, language=language, output_path=tmp_copy)
+        ocr_pdf_inplace(pdf_path, language=language, output_path=tmp_copy, max_pages=2)
         return _extract_pdf_text(tmp_copy, max_chars)
     except OcrError, OSError, ValueError:
         return ""
     finally:
-        tmp_copy.unlink(missing_ok=True)
+        with suppress(OSError):
+            tmp_copy.unlink(missing_ok=True)
 
 
 def build_retrieval_query(
@@ -793,17 +989,24 @@ def compute_folder_thresholds(
     base: float = MIN_CONFIDENCE_THRESHOLD,
     step: float = CALIBRATION_STEP,
     cap: float = MAX_CONFIDENCE_THRESHOLD,
+    review_folder: str = REVIEW_NEEDED_DIR,
 ) -> dict[str, float]:
     """Derive per-folder confidence thresholds from correction history.
 
-    ``UNDONE`` penalizes the folder it was wrongly filed into;
+    ``UNDONE`` penalizes the folder it was wrongly filed into, unless it takes
+    back a review filing, whose folder the user chose and not the model;
     ``REVIEWED`` penalizes the mistaken ``suggested_folder`` (never the
     human-corrected destination). Legacy rows without a suggestion are
-    ignored, never counted as corrections.
+    ignored, never counted as corrections. All spellings of one folder count
+    together, under the first one seen; *review_folder* has no bar.
     """
     counts: dict[str, int] = {}
+    # Path and digest: the path alone can name another document later.
+    review_filings: set[tuple[str, str]] = set()
+
+    names: dict[str, str] = {}
     try:
-        with open(jsonl_path, encoding="utf-8") as f:
+        with open(jsonl_path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 stripped = line.strip()
                 if not stripped:
@@ -817,32 +1020,38 @@ def compute_folder_thresholds(
                 if not isinstance(record, dict):
                     continue
                 status = str(record.get("status") or "")
+                filed_path = str(record.get("destination_path") or "")
+                filing = (filed_path, str(record.get("sha256") or ""))
                 folder = ""
                 if status == STATUS_UNDONE:
+                    if filing in review_filings:
+                        review_filings.remove(filing)
+                        continue
                     folder = str(record.get("destination_folder") or "")
                 elif status == STATUS_REVIEWED:
+                    if filed_path:
+                        review_filings.add(filing)
                     suggested = str(record.get("suggested_folder") or "")
                     destination = str(record.get("destination_folder") or "")
                     if not suggested or not destination:
                         continue
-                    if normalize_relative_folder(suggested).lower() == (
-                        normalize_relative_folder(destination).lower()
-                    ):
+                    if folder_key(suggested) == folder_key(destination):
                         continue
                     folder = suggested
                 else:
                     continue
-                key = normalize_relative_folder(folder)
-                if not key:
+                key = folder_key(folder)
+                if not key or is_review_folder(folder, review_folder):
                     continue
+                names.setdefault(key, normalize_relative_folder(folder))
                 counts[key] = counts.get(key, 0) + 1
     except OSError, UnicodeError:
         return {}
-    return {name: min(cap, base + step * total) for name, total in counts.items()}
+    return {names[key]: min(cap, base + step * total) for key, total in counts.items()}
 
 
-#: In-process cache of derived thresholds keyed by path -> (size, mtime_ns).
-_THRESHOLDS_CACHE: dict[str, tuple[tuple[int, int], dict[str, float]]] = {}
+#: In-process cache of derived thresholds: path -> ((size, mtime_ns, review folder), bars).
+_THRESHOLDS_CACHE: dict[str, tuple[tuple[int, int, str], dict[str, float]]] = {}
 
 
 def clear_folder_thresholds_cache() -> None:
@@ -850,7 +1059,9 @@ def clear_folder_thresholds_cache() -> None:
     _THRESHOLDS_CACHE.clear()
 
 
-def compute_folder_thresholds_cached(jsonl_path: Path | str) -> dict[str, float]:
+def compute_folder_thresholds_cached(
+    jsonl_path: Path | str, review_folder: str = REVIEW_NEEDED_DIR
+) -> dict[str, float]:
     """Return :func:`compute_folder_thresholds` memoized on file identity.
 
     ``history.jsonl`` is append-only, so ``(size, mtime_ns)`` uniquely
@@ -861,12 +1072,12 @@ def compute_folder_thresholds_cached(jsonl_path: Path | str) -> dict[str, float]
         stat = path.stat()
     except OSError:
         return {}
-    identity = (stat.st_size, stat.st_mtime_ns)
+    identity = (stat.st_size, stat.st_mtime_ns, review_folder)
     key = str(path)
     cached = _THRESHOLDS_CACHE.get(key)
     if cached is not None and cached[0] == identity:
         return dict(cached[1])
-    result = compute_folder_thresholds(path)
+    result = compute_folder_thresholds(path, review_folder=review_folder)
     _THRESHOLDS_CACHE[key] = (identity, dict(result))
     return result
 
@@ -895,32 +1106,66 @@ def propose_hint_keywords(summary: str | None, *, max_keywords: int = 3) -> list
     return keywords
 
 
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"(scanned document|failed scan classification)( \d+)?"
+)
+
+
+def default_hint(
+    description: str, summary: str | None, *, status: str = "", edited: bool = False
+) -> str:
+    """Return the keyword hint to offer in review; empty when there is none."""
+    title = " ".join(str(description or "").replace("_", " ").split()).lower()
+    if re.match(r"blank\b", title):
+        return ""
+    unedited_failure = status == "FAILED" and not edited
+    if not title or unedited_failure or _PLACEHOLDER_TITLE_RE.fullmatch(title):
+        return " ".join(propose_hint_keywords(summary))
+    return title
+
+
 def rebuild_memory(
     db_path: Path | str,
     jsonl_path: Path | str,
     lock_path: Path | str,
     *,
     limit: int = MEMORY_BACKFILL_LIMIT,
+    review_folder: str = REVIEW_NEEDED_DIR,
+    raise_errors: bool = False,
 ) -> int:
-    """Clear the store and re-index history; return rows indexed.
+    """Replace all examples by those in the history; return rows indexed.
 
-    Holds the dedicated ``index.lock`` (never ``operations.lock``).
-    Best-effort: any failure is logged and returns 0, never raises.
+    Holds the dedicated ``index.lock`` (never ``operations.lock``). The old
+    examples stay when the history is missing or the rebuild fails; failures are
+    logged and return 0, or are raised with *raise_errors*.
     """
     try:
         with interprocess_file_lock(Path(lock_path)):
-            store = MemoryStore(db_path)
+            store = MemoryStore(db_path, review_folder)
             try:
-                store.clear()
-            except Exception as e:  # noqa: BLE001 - clear is best-effort
-                logger.warning("RAG memory rebuild clear failed: %s", e)
-            return store.backfill_from_history(jsonl_path, limit=limit)
+                return store.backfill_from_history(
+                    jsonl_path, limit=limit, replace=True, raise_errors=True
+                )
+            except sqlite3.DatabaseError as e:
+                if type(e) is not sqlite3.DatabaseError:
+                    raise
+                # The file itself is damaged: only then start from nothing.
+                store.clear(raise_errors=True)
+                return store.backfill_from_history(
+                    jsonl_path, limit=limit, replace=True, raise_errors=True
+                )
     except Exception as e:  # noqa: BLE001 - rebuild never breaks callers
         logger.warning("RAG memory rebuild failed: %s", e)
+        if raise_errors:
+            raise
         return 0
 
 
-def memory_summary(db_path: Path | str, jsonl_path: Path | str) -> dict[str, Any]:
+def memory_summary(
+    db_path: Path | str,
+    jsonl_path: Path | str,
+    review_folder: str = REVIEW_NEEDED_DIR,
+) -> dict[str, Any]:
     """Return a best-effort filing-memory overview for stats/tray/CLI surfaces.
 
     Read paths never create the database: a missing store yields a zeroed
@@ -947,7 +1192,7 @@ def memory_summary(db_path: Path | str, jsonl_path: Path | str) -> dict[str, Any
                 logger.warning("RAG memory summary timestamp failed: %s", e)
                 last_learned = None
         try:
-            calibrated = compute_folder_thresholds_cached(jsonl_path)
+            calibrated = compute_folder_thresholds_cached(jsonl_path, review_folder)
         except Exception as e:  # noqa: BLE001 - thresholds are best-effort
             logger.warning("RAG memory summary thresholds failed: %s", e)
             calibrated = {}

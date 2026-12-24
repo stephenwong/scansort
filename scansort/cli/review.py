@@ -4,11 +4,12 @@ import argparse
 import os
 import sys
 
-from scansort.classification.memory import propose_hint_keywords
+from scansort.classification.memory import default_hint
 from scansort.cli.args import CliArgs
-from scansort.cli.config import _load_config_or_exit
+from scansort.cli.config import _load_config_or_exit, _with_overrides
 from scansort.core.config import AppConfig, get_default_app_dir
 from scansort.core.constants import (
+    DRY_RUN_REFUSAL,
     HINTS_FILENAME,
     HISTORY_CSV_NAME,
     HISTORY_JSONL_NAME,
@@ -40,7 +41,7 @@ def _print_review_item(item: ReviewItem, idx: int, total: int) -> None:
     if item.summary:
         print(f"Summary: {item.summary}")
     if item.confidence:
-        print(f"Type: {item.document_type} | Confidence: {int(item.confidence * 100)}%")
+        print(f"Type: {item.document_type} | Confidence: {item.confidence * 100:.0f}%")
     if item.suggested_folder:
         print(f"AI Suggestion: {item.suggested_folder}")
     if item.folder_reasoning:
@@ -56,13 +57,23 @@ def _input_or_cancel(prompt: str) -> str | None:
         return None
 
 
+class _ReviewCancelled(Exception):
+    """The user cancelled at a question asked while a document is being filed."""
+
+
 def _confirm_duplicate(record: dict) -> bool:
-    """Prompt whether to file content identical to a previous filing."""
+    """Prompt whether to file content identical to a previous filing.
+
+    Raises:
+        _ReviewCancelled: On Ctrl+C or end of input, which is not an answer.
+    """
     previous = record.get("new_filename") or "a previously filed document"
     answer = _input_or_cancel(
         f"Duplicate of '{previous}' detected. File anyway? [y/N]: "
     )
-    return bool(answer) and answer.strip().lower() in {"y", "yes"}
+    if answer is None:
+        raise _ReviewCancelled
+    return answer.strip().lower() in {"y", "yes"}
 
 
 def _run_cli_review(
@@ -121,13 +132,17 @@ def _run_cli_review(
                 print(f"Skipped {item.filename}.\n")
                 break
 
+            if choice in {"1", "2", "5"} and config.dry_run:
+                print(f"{DRY_RUN_REFUSAL}\n")
+                continue
+
             if choice == "5":
                 raw_confirm = _input_or_cancel(f"Delete {item.filename}? [y/N]: ")
                 if raw_confirm is None:
                     return 0
-                if raw_confirm.strip().lower() == "y":
+                if raw_confirm.strip().lower() in {"y", "yes"}:
                     try:
-                        dismiss_review_item(
+                        deleted = dismiss_review_item(
                             item,
                             history_jsonl=history_jsonl,
                             history_csv=history_csv,
@@ -135,7 +150,12 @@ def _run_cli_review(
                             mirror_csv_path=config.mirror_csv_path,
                             docs_root=config.documents_root,
                         )
-                        print(f"Dismissed {item.filename}.\n")
+                        if deleted:
+                            print(f"Dismissed {item.filename}.\n")
+                        else:
+                            print(
+                                f"{item.filename} is already gone; nothing was deleted.\n"
+                            )
                         break
                     except (OSError, ValueError) as e:
                         print(f"Error dismissing document: {e}\n", file=sys.stderr)
@@ -153,21 +173,22 @@ def _run_cli_review(
                     )
                     if raw_target is None:
                         return 0
-                    target_folder = raw_target.strip()
+                    target_folder = raw_target
             elif choice == "2":
                 raw_target = _input_or_cancel(
                     "Target folder (e.g. Utilities/Electricity): "
                 )
                 if raw_target is None:
                     return 0
-                target_folder = raw_target.strip()
+                target_folder = raw_target
             else:
                 print(
                     f"Error: Invalid choice '{choice}'. Please select a valid option.\n"
                 )
                 continue
 
-            if not target_folder:
+            # Not stripped: a folder name on disk can start or end with a blank.
+            if not target_folder.strip():
                 print("Error: Target folder cannot be empty.\n")
                 continue
 
@@ -183,13 +204,12 @@ def _run_cli_review(
                 return 0
             in_desc = raw_desc.strip() or item.description
 
-            suggested_kw = item.description.replace("_", " ").lower()
-            if not suggested_kw.strip() or suggested_kw == "scanned document":
-                # Generic filenames carry no signal: propose content-derived
-                # keywords from the summary instead. A boilerplate summary
-                # yields an empty string, so Enter saves nothing rather than
-                # persisting a junk hint.
-                suggested_kw = " ".join(propose_hint_keywords(item.summary))
+            suggested_kw = default_hint(
+                in_desc,
+                item.summary,
+                status=item.status,
+                edited=in_desc != item.description,
+            )
             hint_prompt = f"Add keyword hint for '{target_folder}'? [{suggested_kw}] (Enter to accept, type custom, or 'n' to skip): "
             raw_hint = _input_or_cancel(hint_prompt)
             if raw_hint is None:
@@ -197,8 +217,10 @@ def _run_cli_review(
                 return 0
             in_hint = raw_hint.strip()
             hint_to_save: str | None = None
-            if in_hint.lower() != "n":
-                hint_to_save = in_hint or suggested_kw
+            if in_hint.lower() in {"", "y", "yes"}:
+                hint_to_save = suggested_kw
+            elif in_hint.lower() not in {"n", "no"}:
+                hint_to_save = in_hint
 
             indexed = False
 
@@ -227,7 +249,10 @@ def _run_cli_review(
                 if dest.parent == duplicates_dir:
                     print(f"Duplicate moved to the Duplicates folder: {dest.name}.\n")
                 else:
-                    print(f"Successfully filed to {dest.name} in '{target_folder}'.")
+                    folder = dest.parent.relative_to(config.documents_root.resolve())
+                    print(
+                        f"Successfully filed to {dest.name} in '{folder.as_posix()}'."
+                    )
                     if config.rag_memory_enabled and indexed:
                         print("Remembered for future documents.")
                     if not hint_to_save:
@@ -238,6 +263,9 @@ def _run_cli_review(
                         )
                     print()
                 break
+            except _ReviewCancelled:
+                print("\nReview session cancelled.")
+                return 0
             except (OSError, ValueError) as e:
                 print(f"Error filing document: {e}\n")
                 continue
@@ -252,7 +280,21 @@ def handle_review(parsed: argparse.Namespace) -> int:
     config = _load_config_or_exit()
     if config is None:
         return 1
-    items = get_review_queue(config.documents_root, config.fallback_folder)
+    if args.dry_run:
+        config = _with_overrides(config, dry_run=True)
+        if config is None:
+            return 1
+    try:
+        items = get_review_queue(config.documents_root, config.fallback_folder)
+    except (OSError, ValueError) as e:
+        print(f"Error reading the review folder: {e}", file=sys.stderr)
+        return 1
+    if not items and not config.documents_root.is_dir():
+        print(
+            f"The Documents folder cannot be reached: {config.documents_root}",
+            file=sys.stderr,
+        )
+        return 1
     if not items:
         print(f"No documents currently require review in '{config.fallback_folder}'.")
         return 0
@@ -284,4 +326,11 @@ def handle_review(parsed: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
 
+    if sys.stdin is None:  # the packaged app is a windowed program
+        print(
+            "Error: ScanSort cannot ask questions here, because it has no keyboard "
+            "input. Use 'ScanSort.exe review --gui' instead.",
+            file=sys.stderr,
+        )
+        return 1
     return _run_cli_review(items, config, limit=args.limit)

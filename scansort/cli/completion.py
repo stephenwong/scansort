@@ -34,19 +34,28 @@ _scansort_completion() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     subcommands="__SCAN_SORT_SUBCOMMANDS__"
 
-    if [ "$COMP_CWORD" -eq 1 ]; then
+    # The subcommand is the first word that is not a global flag.
+    local i=1
+    while [ "$i" -lt "$COMP_CWORD" ] && [[ "${COMP_WORDS[i]}" == -* ]]; do i=$((i+1)); done
+    if [ "$COMP_CWORD" -eq "$i" ]; then
         COMPREPLY=( $(compgen -W "$subcommands --version -V --help -v --verbose --dry-run --minimized" -- "$cur") )
         return 0
     fi
 
-    case "${COMP_WORDS[1]}" in
+    case "$prev" in
+        --watch-folder|--documents-folder|--documents-root) return 0 ;;
+    esac
+
+    case "${COMP_WORDS[i]}" in
         watch)
             opts="--watch-folder --documents-root --dry-run --minimized -v --verbose --help"
             ;;
         file)
+            [[ "$cur" == -* ]] || return 0
             opts="--copy -c --dry-run -v --verbose --help"
             ;;
         ocr-backfill)
+            [[ "$cur" == -* ]] || return 0
             opts="--dry-run --limit --language -v --verbose --help"
             ;;
         review)
@@ -68,7 +77,7 @@ _scansort_completion() {
             opts="--list --forget-folder --clear --rebuild -n --limit --json -v --verbose --help"
             ;;
         rescan)
-            opts="--json -v --verbose --help"
+            opts="--json --doctor -v --verbose --help"
             ;;
         check-update)
             opts="--json -v --verbose --help"
@@ -87,7 +96,7 @@ _scansort_completion() {
     COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
     return 0
 }
-complete -F _scansort_completion scansort
+complete -o bashdefault -o default -F _scansort_completion scansort
 """
 
 _ZSH_TEMPLATE = """#compdef scansort
@@ -111,7 +120,7 @@ _scansort() {
         'completion:Generate shell completion script'
     )
 
-    _arguments -C \\
+    _arguments -C -A "-*" \\
         '(-V --version)'{-V,--version}'[Show version number]' \\
         '(-v --verbose)'{-v,--verbose}'[Enable verbose debug logging]' \\
         '--dry-run[Simulate actions without moving files]' \\
@@ -179,7 +188,7 @@ _scansort() {
                 history)
                     _arguments \\
                         '(-n --limit)'{-n,--limit}'[Limit records]:count:' \\
-                        '--status[Filter status]:status:(SUCCESS DUPLICATE FAILED UNDONE COLLISION_RENAMED REVIEWED OCR_BACKFILLED)' \\
+                        '--status[Filter status]:status:(SUCCESS DUPLICATE FAILED UNDONE COLLISION_RENAMED REVIEWED OCR_BACKFILLED DOCTOR_MERGED DISMISSED)' \\
                         '(-q --search)'{-q,--search}'[Search query]:query:' \\
                         '--reverse[Oldest first]' \\
                         '--json[Output JSON]'
@@ -196,8 +205,17 @@ _scansort() {
                         '(-n --limit)'{-n,--limit}'[Limit examples]:count:' \
                         '--json[Output JSON]'
                     ;;
-                rescan|check-update)
+                rescan)
+                    _arguments '--json[Output JSON]' '--doctor[Analyze folder health]'
+                    ;;
+                check-update)
                     _arguments '--json[Output JSON]'
+                    ;;
+                review)
+                    _arguments \\
+                        '(-g --gui)'{-g,--gui}'[Open the review dialog]' \\
+                        '(-c --cli)'{-c,--cli}'[Review in the terminal]' \\
+                        '--limit[Maximum documents]:count:'
                     ;;
                 completion)
                     _arguments '1:shell:(bash zsh fish powershell)'
@@ -228,14 +246,14 @@ complete -c scansort -f -n "not __fish_seen_subcommand_from $commands" -a "memor
 complete -c scansort -f -n "not __fish_seen_subcommand_from $commands" -a "help" -d "Show help for a command"
 complete -c scansort -f -n "not __fish_seen_subcommand_from $commands" -a "completion" -d "Generate shell completion script"
 
-complete -c scansort -l version -s V -d "Show program's version number"
+complete -c scansort -n "not __fish_seen_subcommand_from $commands" -l version -s V -d "Show program's version number"
 complete -c scansort -l verbose -s v -d "Enable verbose debug logging"
-complete -c scansort -l dry-run -d "Simulate actions without moving files"
-complete -c scansort -l minimized -d "Start minimized to tray"
+complete -c scansort -n "not __fish_seen_subcommand_from $commands" -l dry-run -d "Simulate actions without moving files"
+complete -c scansort -n "not __fish_seen_subcommand_from $commands" -l minimized -d "Start minimized to tray"
 
 # Subcommand specific options
-complete -c scansort -n "__fish_seen_subcommand_from watch" -l watch-folder -a "(__fish_complete_directories)" -d "Override drop folder"
-complete -c scansort -n "__fish_seen_subcommand_from watch" -l documents-root -a "(__fish_complete_directories)" -d "Override documents root"
+complete -c scansort -n "__fish_seen_subcommand_from watch" -l watch-folder -x -a "(__fish_complete_directories)" -d "Override drop folder"
+complete -c scansort -n "__fish_seen_subcommand_from watch" -l documents-root -x -a "(__fish_complete_directories)" -d "Override documents root"
 complete -c scansort -n "__fish_seen_subcommand_from watch" -l dry-run -d "Simulate actions"
 complete -c scansort -n "__fish_seen_subcommand_from watch" -l minimized -d "Start minimized"
 
@@ -243,53 +261,54 @@ complete -c scansort -n "__fish_seen_subcommand_from file" -s c -l copy -d "Pres
 complete -c scansort -n "__fish_seen_subcommand_from file" -l dry-run -d "Simulate filing actions"
 
 complete -c scansort -n "__fish_seen_subcommand_from ocr-backfill" -l dry-run -d "List OCR candidates only"
-complete -c scansort -n "__fish_seen_subcommand_from ocr-backfill" -l limit -d "Maximum PDFs to process"
-complete -c scansort -n "__fish_seen_subcommand_from ocr-backfill" -l language -d "Tesseract language code"
+complete -c scansort -n "__fish_seen_subcommand_from ocr-backfill" -l limit -x -d "Maximum PDFs to process"
+complete -c scansort -n "__fish_seen_subcommand_from ocr-backfill" -l language -x -d "Tesseract language code"
 
 complete -c scansort -n "__fish_seen_subcommand_from config" -l show -d "Display current configuration"
 complete -c scansort -n "__fish_seen_subcommand_from config" -l json -d "Output configuration as JSON"
 complete -c scansort -n "__fish_seen_subcommand_from config" -l path -d "Print configuration path"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l get -d "Inspect a setting"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l set -d "Set a setting"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l set-key -d "Store Gemini API key"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l gemini-model -a "gemini-3.1-flash-lite gemini-3.5-flash-lite" -d "Set Gemini model"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l autostart -a "enable disable" -d "Toggle auto-start on boot"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l context-menu -a "enable disable" -d "Toggle Windows Explorer context menu"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l ocr -a "enable disable" -d "Toggle OCR text layer embedding"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l ocr-menu -a "enable disable" -d "Toggle searchable context menu"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l rag-memory -a "enable disable" -d "Toggle self-improving filing memory"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l watch-folder -a "(__fish_complete_directories)" -d "Set watch folder"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l documents-folder -a "(__fish_complete_directories)" -d "Set documents root"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l fallback-folder -d "Set fallback folder"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l max-depth -d "Set max folder depth"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l mirror-csv -a "enable disable" -d "Mirror history CSV"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l auto-update -a "enable disable" -d "Toggle auto-update"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l update-check-interval -d "Set update check interval"
-complete -c scansort -n "__fish_seen_subcommand_from config" -l dry-run -a "enable disable" -d "Toggle dry-run mode"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l get -x -d "Inspect a setting"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l set -x -d "Set a setting"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l set-key -x -d "Store Gemini API key"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l gemini-model -x -a "gemini-3.1-flash-lite gemini-3.5-flash-lite" -d "Set Gemini model"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l autostart -x -a "enable disable" -d "Toggle auto-start on boot"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l context-menu -x -a "enable disable" -d "Toggle Windows Explorer context menu"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l ocr -x -a "enable disable" -d "Toggle OCR text layer embedding"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l ocr-menu -x -a "enable disable" -d "Toggle searchable context menu"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l rag-memory -x -a "enable disable" -d "Toggle self-improving filing memory"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l watch-folder -x -a "(__fish_complete_directories)" -d "Set watch folder"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l documents-folder -x -a "(__fish_complete_directories)" -d "Set documents root"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l fallback-folder -x -d "Set fallback folder"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l max-depth -x -d "Set max folder depth"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l mirror-csv -x -a "enable disable" -d "Mirror history CSV"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l auto-update -x -a "enable disable" -d "Toggle auto-update"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l update-check-interval -x -d "Set update check interval"
+complete -c scansort -n "__fish_seen_subcommand_from config" -l dry-run -x -a "enable disable" -d "Toggle dry-run mode"
 
 complete -c scansort -n "__fish_seen_subcommand_from review" -s g -l gui -d "Use GUI review dialog"
 complete -c scansort -n "__fish_seen_subcommand_from review" -s c -l cli -d "Use interactive CLI review"
-complete -c scansort -n "__fish_seen_subcommand_from review" -l limit -d "Limit number of items"
+complete -c scansort -n "__fish_seen_subcommand_from review" -l limit -x -d "Limit number of items"
 
-complete -c scansort -n "__fish_seen_subcommand_from logs" -s n -l lines -d "Lines to show"
+complete -c scansort -n "__fish_seen_subcommand_from logs" -s n -l lines -x -d "Lines to show"
 complete -c scansort -n "__fish_seen_subcommand_from logs" -s f -l follow -d "Follow log output"
-complete -c scansort -n "__fish_seen_subcommand_from logs" -l level -a "DEBUG INFO WARNING ERROR CRITICAL" -d "Filter log level"
+complete -c scansort -n "__fish_seen_subcommand_from logs" -l level -x -a "DEBUG INFO WARNING ERROR CRITICAL" -d "Filter log level"
 complete -c scansort -n "__fish_seen_subcommand_from logs" -l clear -d "Clear log file"
 
-complete -c scansort -n "__fish_seen_subcommand_from history" -s n -l limit -d "Limit records"
-complete -c scansort -n "__fish_seen_subcommand_from history" -l status -a "SUCCESS DUPLICATE FAILED UNDONE COLLISION_RENAMED REVIEWED OCR_BACKFILLED" -d "Filter by status"
-complete -c scansort -n "__fish_seen_subcommand_from history" -s q -l search -d "Search query"
+complete -c scansort -n "__fish_seen_subcommand_from history" -s n -l limit -x -d "Limit records"
+complete -c scansort -n "__fish_seen_subcommand_from history" -l status -x -a "SUCCESS DUPLICATE FAILED UNDONE COLLISION_RENAMED REVIEWED OCR_BACKFILLED DOCTOR_MERGED DISMISSED" -d "Filter by status"
+complete -c scansort -n "__fish_seen_subcommand_from history" -s q -l search -x -d "Search query"
 complete -c scansort -n "__fish_seen_subcommand_from history" -l reverse -d "Reverse order"
 complete -c scansort -n "__fish_seen_subcommand_from history" -l json -d "Output JSON"
 
 complete -c scansort -n "__fish_seen_subcommand_from stats" -l json -d "Output JSON"
 complete -c scansort -n "__fish_seen_subcommand_from memory" -l list -d "List learned examples"
-complete -c scansort -n "__fish_seen_subcommand_from memory" -l forget-folder -d "Forget a folder"
+complete -c scansort -n "__fish_seen_subcommand_from memory" -l forget-folder -x -d "Forget a folder"
 complete -c scansort -n "__fish_seen_subcommand_from memory" -l clear -d "Clear learned examples"
 complete -c scansort -n "__fish_seen_subcommand_from memory" -l rebuild -d "Rebuild from history"
-complete -c scansort -n "__fish_seen_subcommand_from memory" -s n -l limit -d "Limit examples"
+complete -c scansort -n "__fish_seen_subcommand_from memory" -s n -l limit -x -d "Limit examples"
 complete -c scansort -n "__fish_seen_subcommand_from memory" -l json -d "Output JSON"
 complete -c scansort -n "__fish_seen_subcommand_from rescan" -l json -d "Output JSON"
+complete -c scansort -n "__fish_seen_subcommand_from rescan" -l doctor -d "Analyze folder health"
 complete -c scansort -n "__fish_seen_subcommand_from check-update" -l json -d "Output JSON"
 complete -c scansort -n "__fish_seen_subcommand_from completion" -a "bash zsh fish powershell" -d "Shell type"
 """
@@ -299,16 +318,20 @@ Register-ArgumentCompleter -Native -CommandName scansort -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     $subcommands = __SCAN_SORT_PS_SUBCOMMANDS__
-    $elements = $commandAst.ToString().Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+    $elements = @($commandAst.CommandElements | ForEach-Object { "$_" })
+    $words = @($elements -notlike '-*')
 
-    if ($elements.Count -le 1 -or ($elements.Count -eq 2 -and $wordToComplete -ne '' -and -not $wordToComplete.StartsWith('-'))) {
+    if ($wordToComplete -notlike '-*' -and ($words.Count -le 1 -or ($words.Count -eq 2 -and $wordToComplete -ne ''))) {
         $subcommands | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
             [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
         }
         return
     }
 
-    $flags = @('--version', '-V', '--verbose', '-v', '--dry-run', '--minimized', '--help')
+    $flags = @('--verbose', '-v', '--help')
+    if (-not ($elements | Where-Object { $_ -in $subcommands })) {
+        $flags += @('--version', '-V', '--dry-run', '--minimized')
+    }
     if ($elements -contains 'watch') {
         $flags += @('--watch-folder', '--documents-root', '--dry-run', '--minimized')
     }
@@ -330,7 +353,10 @@ Register-ArgumentCompleter -Native -CommandName scansort -ScriptBlock {
     elseif ($elements -contains 'history') {
         $flags += @('-n', '--limit', '--status', '-q', '--search', '--reverse', '--json')
     }
-    elseif ($elements -contains 'stats' -or $elements -contains 'rescan' -or $elements -contains 'check-update') {
+    elseif ($elements -contains 'rescan') {
+        $flags += @('--json', '--doctor')
+    }
+    elseif ($elements -contains 'stats' -or $elements -contains 'check-update') {
         $flags += @('--json')
     }
     elseif ($elements -contains 'memory') {

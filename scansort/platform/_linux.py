@@ -43,7 +43,8 @@ def xdg_file_has_markers(path: Path, *markers: str) -> bool:
     if not path.exists():
         return False
     try:
-        content = path.read_text(encoding="utf-8")
-    except OSError, UnicodeDecodeError:
+        # Every marker is ASCII, so a byte in another encoding does no harm.
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return False
     return all(marker in content for marker in markers)

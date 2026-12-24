@@ -64,8 +64,8 @@ def update_is_due(state_path: Path, interval_days: int) -> bool:
     """Return True when the last completed check is older than the interval.
 
     An interval of 0 (or negative) means check on every launch.
-    Missing, malformed, or timezone-naive timestamps count as due so a corrupt
-    state file can never suppress an update check.
+    Missing, malformed, timezone-naive, or future timestamps count as due so a
+    corrupt state file or a wrong clock can never suppress an update check.
     """
     if interval_days <= 0:
         return True
@@ -79,7 +79,8 @@ def update_is_due(state_path: Path, interval_days: int) -> bool:
         return True
     if checked.tzinfo is None:
         return True
-    return datetime.now(UTC) - checked >= timedelta(days=interval_days)
+    elapsed = datetime.now(UTC) - checked
+    return not timedelta(0) <= elapsed < timedelta(days=interval_days)
 
 
 def record_applied_update(
@@ -108,6 +109,33 @@ def clear_applied_notification(state_path: Path) -> None:
     _mutate_state(state_path, _apply, "Could not clear update notification marker")
 
 
+def record_update_attempt(
+    state_path: Path, version: str, when: datetime | None = None
+) -> None:
+    """Remember that the install of *version* was handed to the helper."""
+
+    def _apply(state: dict) -> bool:
+        state["attempted_version"] = version
+        state["attempted_at"] = (when or datetime.now(UTC)).isoformat()
+        return True
+
+    _mutate_state(state_path, _apply, "Could not record update attempt")
+
+
+def recently_failed(state_path: Path, version: str, days: int = 7) -> bool:
+    """Return True when *version* was tried in the last *days* days without success."""
+    state = load_state(state_path)
+    if state.get("attempted_version") != version:
+        return False
+    if state.get("applied_version") == version:
+        return False
+    try:
+        attempted = datetime.fromisoformat(str(state.get("attempted_at")))
+        return timedelta(0) <= datetime.now(UTC) - attempted < timedelta(days=days)
+    except TypeError, ValueError:
+        return False
+
+
 def applied_version(state_path: Path) -> str | None:
     """Return the version of the last applied release, if recorded."""
     value = load_state(state_path).get("applied_version")
@@ -118,7 +146,9 @@ __all__ = [
     "applied_version",
     "clear_applied_notification",
     "load_state",
+    "recently_failed",
     "record_applied_update",
+    "record_update_attempt",
     "record_update_check",
     "update_is_due",
 ]

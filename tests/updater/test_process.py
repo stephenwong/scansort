@@ -5,7 +5,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -30,6 +30,22 @@ def _make_tree(root: Path, name: str, marker: str) -> Path:
 @pytest.fixture(autouse=True)
 def _speed_up_wait_poll_interval(monkeypatch):
     monkeypatch.setattr(proc, "WAIT_POLL_INTERVAL", 0.001)
+
+
+@pytest.fixture
+def relaunch(monkeypatch) -> MagicMock:
+    """Record starts of the installed app instead of launching it."""
+    launch = MagicMock()
+    monkeypatch.setattr(proc, "launch_installed_app", launch)
+    monkeypatch.setattr(proc, "show_toast", MagicMock())
+    monkeypatch.setattr(proc, "RESTART_GUARD_SECONDS", 0)
+    return launch
+
+
+@contextmanager
+def _held_guard(lock_path: Path):
+    """Stand in for an instance lock that another ScanSort holds."""
+    yield False
 
 
 def test_wait_for_process_exit_posix_live_and_exited(tmp_path: Path, monkeypatch):
@@ -277,8 +293,12 @@ def test_wait_for_process_exit_selects_windows_waiter(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_perform_self_update_requires_frozen_windows_build():
-    assert perform_self_update(1, "/tmp", "/tmp", __version__) == 1
+def test_perform_self_update_requires_frozen_windows_build(
+    tmp_path: Path, relaunch: MagicMock
+):
+    install_dir = _make_tree(tmp_path, "ScanSort", "old")
+    assert perform_self_update(1, install_dir, tmp_path, __version__) == 1
+    relaunch.assert_not_called()
 
 
 @patch.dict("sys.modules", {"msvcrt": MagicMock()})
@@ -334,22 +354,45 @@ def test_perform_self_update_without_relaunch(tmp_path: Path, monkeypatch):
     monkeypatch.delattr(sys, "frozen", raising=False)
 
 
-def test_perform_self_update_validates_staged_and_install(tmp_path: Path, monkeypatch):
+@patch.dict("sys.modules", {"msvcrt": MagicMock()})
+def test_perform_self_update_validates_staged_and_install(
+    tmp_path: Path, monkeypatch, relaunch: MagicMock
+):
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr("os.chdir", MagicMock())
+    events = MagicMock()
+    events.wait.return_value = True
+    events.attach_mock(relaunch, "relaunch")
+    monkeypatch.setattr(proc, "wait_for_process_exit", events.wait)
     install_dir = _make_tree(tmp_path, "ScanSort", "old")
     empty = tmp_path / f"ScanSort.stage-{__version__}"
     empty.mkdir()
+    app_dir = tmp_path / "appdata"
 
-    assert perform_self_update(1, install_dir, empty, __version__) == 1
-    assert perform_self_update(1, empty, install_dir, __version__) == 1
+    code = perform_self_update(1, install_dir, empty, __version__, app_dir=app_dir)
+    assert code == 1
+    # The old process must be gone first; it still holds the instance lock.
+    assert events.mock_calls == [call.wait(1), call.relaunch(install_dir)]
+    code = perform_self_update(1, empty, install_dir, __version__, app_dir=app_dir)
+    assert code == 1
     monkeypatch.delattr(sys, "frozen", raising=False)
 
 
-def test_perform_self_update_aborts_when_old_process_still_running(
-    tmp_path: Path, monkeypatch
+@patch.dict("sys.modules", {"msvcrt": MagicMock()})
+@pytest.mark.parametrize(
+    ("guard_held", "exit_code", "running_build"),
+    [(True, 1, b"old"), (False, 0, b"new")],
+)
+def test_perform_self_update_lets_the_instance_lock_decide_after_a_timeout(
+    tmp_path: Path,
+    monkeypatch,
+    relaunch: MagicMock,
+    guard_held: bool,
+    exit_code: int,
+    running_build: bytes,
 ):
+    """A PID that still exists may belong to another program by now."""
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr("os.chdir", MagicMock())
@@ -357,17 +400,24 @@ def test_perform_self_update_aborts_when_old_process_still_running(
         "scansort.updater.process.wait_for_process_exit",
         lambda pid, timeout=60.0: False,
     )
+    if guard_held:
+        monkeypatch.setattr("scansort.updater.process.instance_guard", _held_guard)
     install_dir = _make_tree(tmp_path, "ScanSort", "old")
     staged_dir = _make_tree(tmp_path, f"ScanSort.stage-{__version__}", "new")
 
-    assert perform_self_update(1, install_dir, staged_dir, __version__) == 1
-    assert (install_dir / "ScanSort.exe").read_bytes() == b"old"
+    code = perform_self_update(
+        1, install_dir, staged_dir, __version__, app_dir=tmp_path / "appdata"
+    )
+
+    assert code == exit_code
+    assert (install_dir / "ScanSort.exe").read_bytes() == running_build
+    relaunch.assert_called_once_with(install_dir)
     monkeypatch.delattr(sys, "frozen", raising=False)
 
 
 @patch.dict("sys.modules", {"msvcrt": MagicMock()})
 def test_perform_self_update_defers_when_another_instance_runs(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, relaunch: MagicMock
 ):
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
@@ -375,36 +425,44 @@ def test_perform_self_update_defers_when_another_instance_runs(
     monkeypatch.setattr(
         "scansort.updater.process.wait_for_process_exit", lambda pid, timeout=60.0: True
     )
-
-    @contextmanager
-    def denied_guard(lock_path):
-        yield False
-
-    monkeypatch.setattr("scansort.updater.process.instance_guard", denied_guard)
+    monkeypatch.setattr("scansort.updater.process.instance_guard", _held_guard)
     install_dir = _make_tree(tmp_path, "ScanSort", "old")
     staged_dir = _make_tree(tmp_path, f"ScanSort.stage-{__version__}", "new")
 
-    assert perform_self_update(1, install_dir, staged_dir, __version__) == 1
+    code = perform_self_update(
+        1, install_dir, staged_dir, __version__, app_dir=tmp_path / "appdata"
+    )
+
+    assert code == 1
     assert (install_dir / "ScanSort.exe").read_bytes() == b"old"
     assert staged_dir.exists()
     monkeypatch.delattr(sys, "frozen", raising=False)
 
 
-def test_perform_self_update_tolerates_chdir_oserror(tmp_path: Path, monkeypatch):
+@patch.dict("sys.modules", {"msvcrt": MagicMock()})
+def test_perform_self_update_tolerates_chdir_oserror(
+    tmp_path: Path, monkeypatch, relaunch: MagicMock
+):
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr("os.chdir", MagicMock(side_effect=OSError("permission denied")))
+    monkeypatch.setattr(proc, "wait_for_process_exit", lambda pid: True)
     install_dir = _make_tree(tmp_path, "ScanSort", "old")
     empty = tmp_path / f"ScanSort.stage-{__version__}"
     empty.mkdir()
 
     # Even if chdir fails, perform_self_update continues its checks gracefully
-    assert perform_self_update(1, install_dir, empty, __version__) == 1
+    code = perform_self_update(
+        1, install_dir, empty, __version__, app_dir=tmp_path / "appdata"
+    )
+    assert code == 1
     monkeypatch.delattr(sys, "frozen", raising=False)
 
 
 @patch.dict("sys.modules", {"msvcrt": MagicMock()})
-def test_perform_self_update_returns_1_on_lock_oserror(tmp_path: Path, monkeypatch):
+def test_perform_self_update_returns_1_on_lock_oserror(
+    tmp_path: Path, monkeypatch, relaunch: MagicMock
+):
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(
@@ -423,22 +481,20 @@ def test_perform_self_update_returns_1_on_lock_oserror(tmp_path: Path, monkeypat
         1234, install_dir, staged_dir, __version__, app_dir=app_dir
     )
     assert code == 1
+    relaunch.assert_called_once_with(install_dir)
     monkeypatch.delattr(sys, "frozen", raising=False)
 
 
 @patch.dict("sys.modules", {"msvcrt": MagicMock()})
 def test_perform_self_update_relaunch_failure_still_reports_success(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, relaunch: MagicMock
 ):
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(
         "scansort.updater.process.wait_for_process_exit", lambda pid, timeout=60.0: True
     )
-    monkeypatch.setattr(
-        "scansort.updater.process.launch_installed_app",
-        MagicMock(side_effect=UpdateError("cannot spawn")),
-    )
+    relaunch.side_effect = UpdateError("cannot spawn")
     monkeypatch.setattr("os.chdir", MagicMock())
 
     install_dir = _make_tree(tmp_path, "ScanSort", "old")
@@ -450,7 +506,98 @@ def test_perform_self_update_relaunch_failure_still_reports_success(
     )
     assert code == 0
     assert (install_dir / "ScanSort.exe").read_bytes() == b"new"
+    # Nothing else tells the user that no ScanSort runs any more.
+    proc.show_toast.assert_called_once()
+    assert "could not be started" in proc.show_toast.call_args.args[1]
     monkeypatch.delattr(sys, "frozen", raising=False)
+
+
+@patch.dict("sys.modules", {"msvcrt": MagicMock()})
+@pytest.mark.parametrize("start_works", [True, False])
+def test_perform_self_update_starts_the_old_build_after_a_failed_swap(
+    tmp_path: Path, monkeypatch, relaunch: MagicMock, caplog, start_works: bool
+):
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr("os.chdir", MagicMock())
+    monkeypatch.setattr(
+        "scansort.updater.process.wait_for_process_exit", lambda pid, timeout=60.0: True
+    )
+    monkeypatch.setattr(
+        "scansort.updater.process.replace_install_dir",
+        MagicMock(side_effect=UpdateError("folder in use")),
+    )
+    if not start_works:
+        relaunch.side_effect = UpdateError("blocked")
+    install_dir = _make_tree(tmp_path, "ScanSort", "old")
+    staged_dir = _make_tree(tmp_path, f"ScanSort.stage-{__version__}", "new")
+
+    code = perform_self_update(
+        1, install_dir, staged_dir, __version__, app_dir=tmp_path / "appdata"
+    )
+
+    assert code == 1
+    relaunch.assert_called_once_with(install_dir)
+    assert "folder in use" in caplog.text
+    assert ("Could not start ScanSort again: blocked" in caplog.text) is not start_works
+    proc.show_toast.assert_called_once()
+    title, message = proc.show_toast.call_args.args
+    assert title == "ScanSort update failed"
+    # Nothing else tells the user that no ScanSort runs any more.
+    assert ("could not be started again" in message) is not start_works
+    assert ("The current version keeps running" in message) is start_works
+
+
+@patch.dict("sys.modules", {"msvcrt": MagicMock()})
+@pytest.mark.parametrize("attempt_recorded", [True, False])
+def test_failed_self_update_cannot_repeat_in_an_endless_loop(
+    tmp_path: Path, monkeypatch, relaunch: MagicMock, attempt_recorded: bool
+):
+    """ScanSort 2.1.0 and older do not record that they handed an update off."""
+    from scansort.updater.state import record_update_attempt
+
+    held: list[Path] = []
+    waits: list[tuple[float, list[Path]]] = []
+    app_dir = tmp_path / "appdata"
+    install_dir = _make_tree(tmp_path, "ScanSort", "old")
+    if attempt_recorded:
+        record_update_attempt(app_dir / "update_state.json", "9.0.0")
+
+    @contextmanager
+    def recording_guard(lock_path: Path):
+        held.append(lock_path)
+        try:
+            yield lock_path.name == "update.lock"
+        finally:
+            held.remove(lock_path)
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr("os.chdir", MagicMock())
+    monkeypatch.setattr(proc, "wait_for_process_exit", lambda pid: True)
+    monkeypatch.setattr(proc, "instance_guard", recording_guard)
+    monkeypatch.setattr(proc, "RESTART_GUARD_SECONDS", 60)
+    monkeypatch.setattr(
+        proc.time, "sleep", lambda seconds: waits.append((seconds, list(held)))
+    )
+    staged_dir = _make_tree(tmp_path, "ScanSort.stage-9.0.0", "new")
+    held_at_start: list[list[Path]] = []
+    relaunch.side_effect = lambda install_dir: held_at_start.append(list(held))
+
+    code = perform_self_update(1, install_dir, staged_dir, "9.0.0", app_dir=app_dir)
+
+    assert code == 1
+    if attempt_recorded:
+        # The old build skips the version itself and says so.
+        assert held_at_start == [[]]
+        assert waits == []
+        proc.show_toast.assert_not_called()
+    else:
+        locks = [app_dir / "update.lock", tmp_path / "ScanSort.lock" / "update.lock"]
+        assert held_at_start == [locks]
+        assert waits == [(60, locks)]
+        proc.show_toast.assert_called_once()
+    assert held == []
 
 
 def test_wait_windows_process_keeps_polling_on_wait_failed(monkeypatch):

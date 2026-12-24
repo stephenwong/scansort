@@ -1,13 +1,17 @@
 """Unit tests for scansort.cli.config module."""
 
+import json
+import logging
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from scansort import __version__
+from scansort.cli.config import _load_config_or_exit, report_outcome
 from scansort.cli.root import main_cli
 from scansort.core.config import AppConfig
+from scansort.core.constants import DEFAULT_GEMINI_MODEL
 
 
 def test_cli_config_show(capsys):
@@ -290,7 +294,7 @@ def test_cli_config_set_unknown_key(capsys):
 
 
 def test_cli_config_direct_flags(tmp_path: Path, capsys):
-    cfg = AppConfig()
+    cfg = AppConfig(watch_folder=tmp_path / "Inbox", documents_root=tmp_path / "Docs")
     with (
         patch("scansort.cli.config.load_config", return_value=cfg),
         patch("scansort.cli.config.save_config") as mock_save,
@@ -327,8 +331,6 @@ def test_cli_config_direct_flags(tmp_path: Path, capsys):
 
 
 def test_cli_config_show_json(capsys):
-    import json
-
     with (
         patch("scansort.cli.config.load_config", return_value=AppConfig()),
         patch("scansort.cli.config.get_api_key", return_value="AIzaSySecretKey0000"),
@@ -341,6 +343,17 @@ def test_cli_config_show_json(capsys):
         assert data["start_on_boot"] is True
         assert "AIza" in data["gemini_api_key"]
         assert "SecretKey" not in data["gemini_api_key"]
+
+
+def test_cli_config_change_with_json_prints_only_json(capsys):
+    with (
+        patch("scansort.cli.config.load_config", return_value=AppConfig()),
+        patch("scansort.cli.config.save_config"),
+    ):
+        assert main_cli(["config", "--max-depth", "4", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["max_folder_depth"] == 4
+    assert "Updated max folder depth to: 4" in captured.err
 
 
 def test_cli_config_set_type_variants(tmp_path: Path, capsys):
@@ -632,3 +645,320 @@ def test_cli_config_show_rag_memory_field(capsys):
 
         assert main_cli(["config", "--json"]) == 0
         assert '"rag_memory_enabled": true' in capsys.readouterr().out
+
+
+def test_report_outcome_prints_when_there_is_a_console(capsys, monkeypatch):
+    toast = MagicMock()
+    monkeypatch.setattr("scansort.cli.config.show_toast", toast)
+    report_outcome("Done")
+    report_outcome("It failed", error=True)
+    out, err = capsys.readouterr()
+    assert (out, err) == ("Done\n", "It failed\n")
+    toast.assert_not_called()
+
+
+def test_report_outcome_reaches_the_user_without_a_console(monkeypatch, caplog):
+    toast = MagicMock()
+    monkeypatch.setattr("scansort.cli.config.show_toast", toast)
+    monkeypatch.setattr("sys.stdout", None)
+    monkeypatch.setattr("sys.stderr", None)
+    report_outcome("It failed", error=True)
+    toast.assert_called_once_with("ScanSort", "It failed")
+    assert "It failed" in caplog.text
+
+
+def test_config_error_reaches_the_user_without_a_console(monkeypatch):
+    toast = MagicMock()
+    monkeypatch.setattr("scansort.cli.config.show_toast", toast)
+    monkeypatch.setattr(
+        "scansort.cli.config.load_config",
+        MagicMock(side_effect=ValueError("bad depth")),
+    )
+    monkeypatch.setattr("sys.stdout", None)
+    monkeypatch.setattr("sys.stderr", None)
+    assert _load_config_or_exit() is None
+    toast.assert_called_once_with("ScanSort", "Configuration error: bad depth")
+
+
+def _store_config(app_dir: Path, **settings: object) -> Path:
+    cfg_file = app_dir / "config.json"
+    cfg_file.write_text(json.dumps(settings), encoding="utf-8")
+    return cfg_file
+
+
+def _refuse_resolve(monkeypatch, *shares: Path) -> None:
+    """Raise what Windows reports for a share that it cannot reach."""
+    real_resolve = Path.resolve
+
+    def resolve(self, strict=False):
+        if self in shares:
+            raise OSError(1231, "The network location cannot be reached")
+        return real_resolve(self, strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+
+def test_cli_config_replaces_an_unreachable_share(
+    mock_app_dir: Path, tmp_path: Path, monkeypatch
+):
+    share = tmp_path / "nas" / "docs"
+    cfg_file = _store_config(
+        mock_app_dir, watch_folder=str(tmp_path / "Inbox"), documents_root=str(share)
+    )
+    _refuse_resolve(monkeypatch, share)
+    local = tmp_path / "Docs"
+    assert main_cli(["config", "--documents-folder", str(local)]) == 0
+    assert json.loads(cfg_file.read_text())["documents_root"] == str(local)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--documents-folder", "~/Docs"],
+        ["--documents-folder", "$DOCS_HOME/Docs"],
+        ["--set", "documents_root", "~/Docs"],
+    ],
+)
+def test_cli_config_expands_the_documents_folder(
+    mock_app_dir: Path, monkeypatch, tmp_path: Path, args
+):
+    monkeypatch.setenv("DOCS_HOME", str(Path.home()))
+    monkeypatch.chdir(tmp_path)
+    assert main_cli(["config", *args]) == 0
+    saved = json.loads((mock_app_dir / "config.json").read_text())
+    assert saved["documents_root"] == str(Path.home() / "Docs")
+    assert not (tmp_path / "~").exists()
+
+
+@pytest.mark.parametrize(
+    "args", [["--max-depth", "4"], ["--set", "max_folder_depth", "4"], ["--show"]]
+)
+def test_cli_config_leaves_a_damaged_file_alone(mock_app_dir: Path, capsys, args):
+    cfg_file = mock_app_dir / "config.json"
+    damaged = b'{"dry_run": true,}'
+    cfg_file.write_bytes(damaged)
+    assert main_cli(["config", *args]) == 1
+    assert "is not valid JSON" in capsys.readouterr().err
+    assert cfg_file.read_bytes() == damaged
+
+
+def test_cli_config_replaces_an_invalid_stored_value(
+    mock_app_dir: Path, tmp_path: Path, capsys, caplog
+):
+    folders = {
+        "watch_folder": str(tmp_path / "Inbox"),
+        "documents_root": str(tmp_path / "Docs"),
+    }
+    cfg_file = _store_config(mock_app_dir, gemini_model="gemini-2.5-flash", **folders)
+    before = cfg_file.read_bytes()
+
+    assert main_cli(["config", "--max-depth", "4"]) == 1
+    assert "gemini_model" in capsys.readouterr().err
+    assert cfg_file.read_bytes() == before
+
+    assert main_cli(["config", "--gemini-model", "gemini-3.5-flash-lite"]) == 0
+    saved = json.loads(cfg_file.read_text())
+    assert saved["gemini_model"] == "gemini-3.5-flash-lite"
+    assert {name: saved[name] for name in folders} == folders
+    # The printed message is enough, and a successful repair needs none at all.
+    assert "invalid settings" not in caplog.text
+
+
+def test_cli_config_blames_the_requested_value_and_not_the_file(
+    mock_app_dir: Path, capsys
+):
+    _store_config(mock_app_dir, gemini_model="gemini-2.5-flash")
+    assert main_cli(["config", "--set", "gemini_model", "bogus"]) == 1
+    message = capsys.readouterr().err
+    assert "gemini-3.5-flash-lite" in message
+    assert "got 'bogus'" in message
+    assert "delete the file" not in message
+
+
+def test_cli_config_blames_the_requested_folder_and_not_the_file(
+    mock_app_dir: Path, tmp_path: Path, capsys
+):
+    """The check of the two folders against each other names no field."""
+    docs = tmp_path / "Docs"
+    _store_config(mock_app_dir, gemini_model="old-model", documents_root=str(docs))
+    change = ["--gemini-model", DEFAULT_GEMINI_MODEL, "--watch-folder"]
+    assert main_cli(["config", *change, str(docs / "Inbox")]) == 1
+    message = capsys.readouterr().err
+    assert "cannot be the same directory" in message
+    assert "delete the file" not in message
+
+
+def test_configuration_errors_are_kept_in_the_log_file(mock_app_dir: Path, caplog):
+    """Nobody sees what the start at login prints on Linux."""
+    _store_config(mock_app_dir, gemini_model="old-model")
+    with caplog.at_level(logging.INFO):
+        assert main_cli(["watch", "--minimized"]) == 1
+    (record,) = (r for r in caplog.records if "invalid settings" in r.getMessage())
+    # A warning would appear on the console beside the printed message.
+    assert record.levelno == logging.INFO
+
+
+def test_cli_config_autostart_replaces_an_invalid_stored_value(mock_app_dir: Path):
+    cfg_file = _store_config(mock_app_dir, start_on_boot="maybe", max_folder_depth=5)
+    before = cfg_file.read_bytes()
+    with patch("scansort.cli.config.disable_autorun", return_value=False):
+        assert main_cli(["config", "--autostart", "disable"]) == 1
+    assert cfg_file.read_bytes() == before
+
+    with patch("scansort.cli.config.disable_autorun", return_value=True):
+        assert main_cli(["config", "--autostart", "disable"]) == 0
+    saved = json.loads(cfg_file.read_text())
+    assert saved["start_on_boot"] is False
+    assert saved["max_folder_depth"] == 5
+
+
+@pytest.mark.parametrize("args", [[], ["--show"], ["--json"], ["--get", "dry_run"]])
+def test_cli_config_shows_settings_while_the_lock_is_held(mock_app_dir, capsys, args):
+    with patch(
+        "scansort.cli.config.interprocess_file_lock",
+        side_effect=OSError("Resource deadlock avoided"),
+    ):
+        assert main_cli(["config", *args]) == 0
+    assert capsys.readouterr().out
+
+
+def test_cli_config_reports_a_change_that_cannot_be_locked(mock_app_dir, capsys):
+    with (
+        patch(
+            "scansort.cli.config.interprocess_file_lock",
+            side_effect=OSError("Resource deadlock avoided"),
+        ),
+        patch("scansort.cli.config.save_config") as mock_save,
+    ):
+        assert main_cli(["config", "--ocr", "enable"]) == 1
+    mock_save.assert_not_called()
+    assert "Could not lock the settings, nothing was changed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--watch-folder", "NoDrive"],
+        ["--documents-folder", "NoDrive"],
+        ["--fallback-folder", "NoDrive"],
+        ["--set", "watch_folder", "NoDrive"],
+        ["--set", "documents_root", "NoDrive"],
+        ["--set", "fallback_folder", "NoDrive"],
+    ],
+)
+def test_cli_config_rejects_a_folder_that_cannot_be_created(
+    tmp_path: Path, monkeypatch, capsys, args
+):
+    monkeypatch.chdir(tmp_path)
+    real_mkdir = Path.mkdir
+
+    def mkdir(self, *mkdir_args, **kwargs):
+        if "NoDrive" in self.parts:
+            raise OSError("The system cannot find the path specified")
+        real_mkdir(self, *mkdir_args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    with patch("scansort.cli.config.save_config") as mock_save:
+        assert main_cli(["config", *args]) == 1
+    mock_save.assert_not_called()
+    assert "cannot find the path specified" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (
+            ["--path", "--max-depth", "5", "--set-key", "AIzaSySecret123"],
+            "--path cannot be combined",
+        ),
+        (["--path", "--get", "dry_run"], "--path cannot be combined"),
+        (["--fallback-folder", ""], "fallback_folder cannot be empty"),
+        (
+            ["--set", "dry_run", "true", "--set", "max_folder_depth", "5"],
+            "--set can be used only once",
+        ),
+    ],
+)
+def test_cli_config_never_drops_a_change_silently(capsys, args, message):
+    with (
+        patch("scansort.cli.config.save_config") as mock_save,
+        patch("scansort.cli.config.set_api_key") as mock_key,
+    ):
+        assert main_cli(["config", *args]) == 1
+    mock_save.assert_not_called()
+    mock_key.assert_not_called()
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("field", ["watch_folder", "documents_root"])
+def test_cli_config_set_rejects_a_blank_folder(capsys, field):
+    with patch("scansort.cli.config.save_config") as mock_save:
+        assert main_cli(["config", "--set", field, " "]) == 1
+    mock_save.assert_not_called()
+    assert f"{field} must not be empty" in capsys.readouterr().err
+
+
+def test_cli_config_show_lists_folder_depth_and_csv_mirror(capsys):
+    cfg = AppConfig(max_folder_depth=7, mirror_log_to_documents=True)
+    with patch("scansort.cli.config.load_config", return_value=cfg):
+        assert main_cli(["config", "--show"]) == 0
+    out = capsys.readouterr().out
+    assert "Max Folder Depth:  7" in out
+    assert "Mirror CSV:        Enabled" in out
+
+
+@pytest.mark.parametrize(
+    ("value", "function"), [("true", "enable_autorun"), ("false", "disable_autorun")]
+)
+def test_cli_config_set_start_on_boot_changes_the_login_entry(
+    mock_app_dir: Path, capsys, value, function
+):
+    cfg_file = mock_app_dir / "config.json"
+    with patch(f"scansort.cli.config.{function}", return_value=False):
+        assert main_cli(["config", "--set", "start_on_boot", value]) == 1
+    assert "auto-start on boot" in capsys.readouterr().err
+    assert not cfg_file.exists()
+
+    with patch(f"scansort.cli.config.{function}", return_value=True) as mock_toggle:
+        assert main_cli(["config", "--set", "start_on_boot", value]) == 0
+    mock_toggle.assert_called_once_with()
+    assert json.loads(cfg_file.read_text())["start_on_boot"] is (value == "true")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_cli_config_get_start_on_boot_reports_the_login_entry(capsys, enabled):
+    with patch("scansort.cli.config.is_autorun_enabled", return_value=enabled):
+        assert main_cli(["config", "--get", "start_on_boot"]) == 0
+    assert capsys.readouterr().out.strip() == str(enabled)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["--dry-run", "enable"], ["--set", "gemini_model", "gemini-3.5-flash-lite"]],
+)
+def test_cli_config_change_asks_for_a_restart(mock_app_dir: Path, capsys, args):
+    """A running ScanSort has read its settings at the start."""
+    assert main_cli(["config", *args]) == 0
+    assert "If ScanSort is running, restart it" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stored_model", ["old-model", None])
+@pytest.mark.parametrize("console", [True, False])
+@pytest.mark.parametrize(
+    "key", ["AIzaSy" + "k" * 33, "AQ.Ab8RN6" + "".join(map(str, range(10, 32)))]
+)
+def test_a_key_typed_into_the_wrong_field_is_not_logged(
+    mock_app_dir: Path, monkeypatch, caplog, key: str, console: bool, stored_model
+):
+    if stored_model:
+        cfg_file = mock_app_dir / "config.json"
+        cfg_file.write_text(json.dumps({"gemini_model": stored_model}))
+    if not console:
+        monkeypatch.setattr("sys.stdout", None)
+    with (
+        caplog.at_level(logging.INFO),
+        patch("scansort.cli.config.show_toast") as toast,
+    ):
+        assert main_cli(["config", "--set", "gemini_model", key]) == 1
+    # Its end: pydantic shortens a long value in the middle, which hides its pattern.
+    assert key[-10:] not in caplog.text + str(toast.call_args_list)
